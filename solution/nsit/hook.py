@@ -1,0 +1,531 @@
+"""Hook entry point: `python3 hook.py <Event>` with the hook's JSON on stdin.
+
+  SessionStart        end rules whose condition is met, follow moved files, flag stale lines, brief Claude
+  UserPromptSubmit    remember what was said (for provenance); nudge Claude to keep a rule said in passing;
+                      bring up rules that belong to this task
+  PreToolUse          block actions a rule forbids; bring up folder/command rules at the moment they matter;
+                      let the plugin's own `nsit` command run without a prompt
+  PostToolUse         after a command works where a similar one failed, keep the lesson; re-check rules after git moves
+  PostToolUseFailure  note the failure; warn when an instruction told Claude to run it
+
+Never raises: any error is logged to .claude/nsit/state/errors.log and the hook stays silent.
+"""
+from __future__ import annotations
+
+import json
+import os
+import re
+import sys
+import time
+import traceback
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE.parent))
+
+from nsit import instructions, render, store  # noqa: E402
+from nsit.matching import command_matches, command_parts, content_words, normalize_command, path_matches, similarity  # noqa: E402
+from nsit.util import now_iso, project_root, read_json, redact, rel, short, state_dir, write_json  # noqa: E402
+
+PLUGIN_ROOT = Path(os.environ.get("CLAUDE_PLUGIN_ROOT") or HERE.parent)
+NSIT = str(PLUGIN_ROOT / "bin" / "nsit")
+TAG = "[never-say-it-twice]"
+
+# ---------------------------------------------------------------- session state
+
+
+def _session_file(root, sid):
+    sid = re.sub(r"[^A-Za-z0-9_-]", "", sid or "default")[:80] or "default"
+    return state_dir(root) / ("session-%s.json" % sid)
+
+
+def load_session(root, sid):
+    s = read_json(_session_file(root, sid), {})
+    s.setdefault("shown", [])
+    s.setdefault("failures", [])
+    s.setdefault("bash_count", 0)
+    return s
+
+
+def save_session(root, sid, s):
+    write_json(_session_file(root, sid), s)
+
+
+def cleanup_sessions(root, days=7):
+    cutoff = time.time() - days * 86400
+    for f in state_dir(root).glob("session-*.json"):
+        try:
+            if f.stat().st_mtime < cutoff:
+                f.unlink()
+        except Exception:
+            pass
+
+
+# ---------------------------------------------------------------- output
+
+
+def emit(event, context="", decision=None, reason=""):
+    out = {}
+    hso = {"hookEventName": event}
+    if decision:
+        hso["permissionDecision"] = decision
+        hso["permissionDecisionReason"] = reason
+    if context:
+        hso["additionalContext"] = context[:9500]
+    if len(hso) > 1:
+        out["hookSpecificOutput"] = hso
+        sys.stdout.write(json.dumps(out))
+
+
+def rule_brief(r) -> str:
+    bits = ["%s: %s" % (r["id"], r["text"])]
+    if r.get("why") and r["why"] != "not given":
+        bits.append("Why: %s" % short(r["why"], 200))
+    bits.append("(%s, %s)" % (short(r.get("who", ""), 60), r.get("when", "")[:10]))
+    if r.get("until"):
+        bits.append("Until: %s." % " or ".join(c.get("desc", "") for c in r["until"]))
+    return " ".join(bits)
+
+
+def _cli_hint():
+    return "`nsit` (also at %s)" % NSIT
+
+
+# ---------------------------------------------------------------- SessionStart
+
+HOW_TO = """How to keep project memory (the never-say-it-twice plugin):
+- When the person states a rule, preference, decision or correction, even in passing ("we use X", "don't touch Y until Z", "no, run it like this"), keep it right away, without asking: `nsit remember --text "<the rule as an instruction>" --why "<their reason>"`. Add `--paths "<glob>"` if it is about certain folders or files, `--topics "<words>"` if it only matters for a kind of task, `--until "<condition>"` if it ends (merged:<branch>, tag:<pattern>, date:YYYY-MM-DD, gone:<path>, contains:<file>:<text>, version:>=X), `--forbid-cmd "<command>"` / `--forbid-path "<glob>"` if breaking it can be caught mechanically, and `--who` naming everyone who agreed it when that isn't just the person (e.g. `--who "the person and Ana (design)"`). Then tell the person in one line what you kept.
+- If `nsit remember` says a similar rule exists, choose: `--replaces R<n>` (the new one supersedes it), `--replaces-line "<text>"` (it supersedes a line someone wrote in CLAUDE.md), or `--keep-both`. Never leave two lines that contradict each other.
+- When a rule no longer applies: `nsit end R<n> --reason "..."`. When a rule was wrong: `nsit forget R<n>`. To change one: `nsit update R<n> ...`.
+- When something fails because of how this project works, and you find the way that works: `nsit learn --failed "<cmd>" --worked "<cmd>" --why "..."`.
+- Never put secrets (keys, tokens, .env values) in a rule. See `nsit --help` and the project-memory skill."""
+
+
+def on_session_start(data, root):
+    sid = data.get("session_id", "")
+    cleanup_sessions(root)
+    with store.editing(root) as mem:
+        notices = store.run_checks(mem, root)
+        render.render_all(root, mem)
+        act = store.active(mem)
+    stale = instructions.stale_lines(root)
+    blocks = instructions.derived_blocks(root)
+    s = load_session(root, sid)
+    s["started"] = now_iso()
+    save_session(root, sid, s)
+
+    out = [TAG + " Project memory is on for this project."]
+    n_glob = len([r for r in act if store.is_global(r)])
+    n_path = len([r for r in act if (r.get("scope") or {}).get("paths")])
+    n_other = len(act) - n_glob - n_path
+    if act:
+        out.append("Kept: %d project-wide rules/lessons (already in CLAUDE.md), %d folder rules (load with their folders), %d task rules (brought up when the task comes)."
+                   % (n_glob, n_path, n_other))
+    if notices:
+        out.append("Since last time:")
+        out += ["- " + n for n in notices]
+    if stale:
+        out.append("Written instructions that look stale because the code moved (fix the line: edit it, or keep a replacement with `nsit remember ... --replaces-line \"...\"`):")
+        for x in stale:
+            out.append("- %s:%d mentions `%s`, which is gone%s: \"%s\"" % (
+                x["file"], x["lineno"], x["missing"], (" (it moved to `%s`)" % x["moved_to"]) if x["moved_to"] else "", short(x["line"], 140)))
+    flagged = [r for r in act if r.get("stale")]
+    for r in flagged:
+        out.append("- %s may be stale (`%s` is gone): %s" % (r["id"], r["stale"]["missing"], short(r["text"], 120)))
+    enforced = [r for r in act if (r.get("forbid") or {}).get("commands") or (r.get("forbid") or {}).get("paths")]
+    if enforced or blocks:
+        out.append("Enforced (the plugin blocks these): " + "; ".join(
+            ["%s %s" % (r["id"], ", ".join(["`%s`" % c for c in r["forbid"].get("commands", [])] + ["edits to `%s`" % p for p in r["forbid"].get("paths", [])])) for r in enforced]
+            + ["`%s` (%s:%d)" % (b["pattern"], b["file"], b["lineno"]) for b in blocks[:8]]))
+    out.append("")
+    out.append(HOW_TO.replace("`nsit", "`nsit", 1))
+    out.append("The command is `nsit` (on PATH); if that fails, run %s." % NSIT)
+    emit("SessionStart", "\n".join(out))
+
+
+# ---------------------------------------------------------------- UserPromptSubmit
+
+_RULE_RE = re.compile(
+    r"\b(always|never|don'?t|do not|stop|avoid|make sure|from now on|going forward|in future|next time|we use|we don'?t|"
+    r"we agreed|agreed|we decided|decided|let'?s (?:use|keep|not|stick|go with)|prefer|instead of|rather than|must|mustn'?t|should(?:n'?t)?|"
+    r"only (?:use|run|touch|edit)|until|leave .{1,40} alone|hands off|remember|rule|convention|policy|is deprecated|no longer|not allowed)\b", re.I)
+_WHY_RE = re.compile(r"\b(because|since|so that|the reason|otherwise|or else|as it|due to)\b", re.I)
+_REPEAT_RE = re.compile(
+    r"\b(again|i told you|i already (?:said|told)|as i said|how many times|keep (?:doing|running|using|editing|touching)|once more|"
+    r"for the (?:second|third|last) time|still (?:doing|running|using)|you did it again|stop doing|i said)\b", re.I)
+_CORRECTION_RE = re.compile(r"^\s*(no[,.! ]|nope|wrong|that'?s (?:wrong|not)|not like that|actually[, ]|don'?t do that|why did you)", re.I)
+
+
+def _topic_hit(r, prompt_words, prompt_low):
+    sc = r.get("scope") or {}
+    for t in sc.get("topics") or []:
+        tw = content_words(t)
+        if t.lower() in prompt_low or (tw and tw <= prompt_words):
+            return True
+    return False
+
+
+def _path_mentioned(r, prompt):
+    sc = r.get("scope") or {}
+    if not sc.get("paths"):
+        return False
+    for tok in re.findall(r"[\w./-]+/[\w./-]*|[\w-]+\.[A-Za-z0-9]{1,6}", prompt):
+        if path_matches(tok.strip("./"), sc["paths"]):
+            return True
+    return False
+
+
+def on_user_prompt(data, root):
+    sid = data.get("session_id", "")
+    prompt = data.get("prompt") or ""
+    s = load_session(root, sid)
+    s["last_prompt"] = short(redact(prompt, root), 600)
+    s["last_prompt_at"] = now_iso()
+    out = []
+    with store.editing(root) as mem:
+        notices = store.run_checks(mem, root, refs=False)
+        if notices:
+            render.render_all(root, mem)
+        act = store.active(mem)
+        low = prompt.lower()
+        words = content_words(prompt)
+        relevant = []
+        for r in act:
+            if store.is_global(r):
+                continue
+            if _topic_hit(r, words, low) or _path_mentioned(r, prompt):
+                relevant.append(r)
+                store.touch(r, "shown")
+        sims = store.similar_rules(mem, prompt, threshold=0.2, limit=3)
+    if notices:
+        out += ["%s %s" % (TAG, n) for n in notices]
+    if relevant:
+        out.append(TAG + " Rules that apply to this task:")
+        out += ["- " + rule_brief(r) for r in relevant]
+        s["shown"] = sorted(set(s["shown"]) | {r["id"] for r in relevant})
+
+    repeat = bool(_REPEAT_RE.search(prompt))
+    rule_like = bool(_RULE_RE.search(prompt)) or bool(_CORRECTION_RE.search(prompt))
+    if rule_like or repeat:
+        msg = [TAG + " This message may state a project rule, decision, correction or a temporary constraint."
+               " If it does, keep it now with `nsit remember --text \"...\" --why \"...\"` (add --paths/--topics/--until/--forbid-cmd/--forbid-path/--who as they fit;"
+               " use their reason, or say \"not given\") and tell them in one line. If it is only a one-off request for this task, keep nothing."]
+        if sims:
+            msg.append("Already kept and possibly related: " + "; ".join("%s \"%s\"" % (r["id"], short(r["text"], 90)) for _, r in sims)
+                       + ". Update or replace one of those instead of adding a near-duplicate.")
+        if repeat:
+            msg.append("They seem to be repeating themselves, so a written rule is being broken. Do not just remember it again:"
+                       " make it enforced, e.g. `nsit update R<n> --forbid-cmd \"<command>\"` or `--forbid-path \"<glob>\"`"
+                       " (or `nsit remember ... --forbid-cmd ...` if it was never kept), so the plugin blocks it next time.")
+        if not _WHY_RE.search(prompt) and not repeat:
+            msg.append("No reason was given; if it isn't obvious from context, keep it with --why \"not given\" rather than inventing one.")
+        out.append(" ".join(msg))
+    save_session(root, sid, s)
+    if out:
+        emit("UserPromptSubmit", "\n".join(out))
+
+
+# ---------------------------------------------------------------- PreToolUse
+
+_EDIT_TOOLS = ("Edit", "Write", "MultiEdit", "NotebookEdit")
+_MUTATING = re.compile(r"(^|\s)(rm|mv|cp|sed\s+-i|perl\s+-i|truncate|tee|git\s+rm|git\s+mv|git\s+checkout\s+--|>|>>)(\s|$)")
+
+
+def _safe_nsit(cmd: str) -> bool:
+    """Our own CLI, alone on the line (no pipes, no chaining, no command substitution outside single quotes)."""
+    c = cmd.strip()
+    first = c.split(None, 1)[0] if c else ""
+    if os.path.basename(first.strip("'\"")) != "nsit":
+        return False
+    q = None
+    i = 0
+    while i < len(c):
+        ch = c[i]
+        if q == "'":
+            if ch == "'":
+                q = None
+        elif q == '"':
+            if ch == "\\":
+                i += 1
+            elif ch == '"':
+                q = None
+            elif ch == "`" or c.startswith("$(", i):
+                return False
+        else:
+            if ch in "'\"":
+                q = ch
+            elif ch == "\\":
+                i += 1
+            elif ch in ";&|<>`\n" or c.startswith("$(", i):
+                return False
+        i += 1
+    return q is None
+
+
+def _cmd_paths(cmd: str):
+    out = []
+    for toks in command_parts(cmd):
+        for t in toks[1:]:
+            if not t.startswith("-") and ("/" in t or "." in t):
+                out.append(t)
+    return out
+
+
+def _deny_text(what, r=None, line=None):
+    if r is not None:
+        why = (" Why: %s." % r["why"].rstrip(".")) if r.get("why") and r["why"] != "not given" else ""
+        return ("%s Blocked: %s breaks project rule %s: \"%s\".%s (Kept from %s, %s.) Do it another way. If the person now explicitly wants this, "
+                "ask them; if they confirm the rule no longer applies, run `nsit end %s --reason \"...\"` and try again."
+                % (TAG, what, r["id"], r["text"], why, short(r.get("who", ""), 60), r.get("when", "")[:10], r["id"]))
+    return ("%s Blocked: %s breaks a written project instruction (%s:%d): \"%s\". Follow that instruction instead. "
+            "If the person says it is out of date, edit that line (or `nsit remember ... --replaces-line`) first."
+            % (TAG, what, line["file"], line["lineno"], short(line["line"], 160)))
+
+
+def on_pre_tool(data, root):
+    sid = data.get("session_id", "")
+    tool = data.get("tool_name", "")
+    ti = data.get("tool_input") or {}
+    mem = store.load(root)
+    act = store.active(mem)
+
+    if tool == "Bash":
+        cmd = ti.get("command") or ""
+        if _safe_nsit(cmd):
+            emit("PreToolUse", decision="allow", reason="never-say-it-twice: its own memory command")
+            return
+        # 1. rules kept by the plugin that forbid a command or editing a path
+        for r in act:
+            fb = r.get("forbid") or {}
+            hit = command_matches(cmd, fb.get("commands"))
+            if not hit and fb.get("paths") and _MUTATING.search(cmd):
+                if any(path_matches(rel(root, p), fb["paths"]) for p in _cmd_paths(cmd)):
+                    hit = "a change to " + ", ".join(fb["paths"])
+            if hit:
+                _record_block(root, r["id"])
+                emit("PreToolUse", decision="deny", reason=_deny_text("`%s`" % short(cmd, 120), r))
+                return
+        # 2. written instructions: "never run `X`", "use `A`, not `B`"
+        cwd_rel = rel(root, data.get("cwd") or str(root))
+        for b in instructions.derived_blocks(root):
+            if b["type"] != "cmd":
+                continue
+            if b["scope"] and not path_matches(cwd_rel + "/x", b["scope"]):
+                continue
+            if command_matches(cmd, [b["pattern"]]):
+                emit("PreToolUse", decision="deny", reason=_deny_text("`%s`" % short(cmd, 120), line=b))
+                return
+        # 3. a command already known to fail here
+        lesson = store.find_lesson(mem, cmd)
+        if lesson:
+            _record_block(root, lesson["id"])
+            emit("PreToolUse", decision="deny", reason="%s `%s` is known to fail in this project (%s: %s). Run `%s` instead."
+                 % (TAG, short(normalize_command(cmd), 80), lesson["id"], lesson.get("why", ""), lesson["lesson"]["worked"]))
+            return
+        # 4. rules that belong to this command
+        s = load_session(root, sid)
+        ctx = [r for r in act if command_matches(cmd, (r.get("scope") or {}).get("commands")) and r["id"] not in s["shown"]]
+        paths = [rel(root, p) for p in _cmd_paths(cmd)]
+        ctx += [r for r in act if (r.get("scope") or {}).get("paths") and r["id"] not in s["shown"] and r not in ctx
+                and any(path_matches(p, r["scope"]["paths"]) for p in paths)]
+        if ctx:
+            _show(root, sid, s, ctx)
+            emit("PreToolUse", context=TAG + " Rules for this command:\n" + "\n".join("- " + rule_brief(r) for r in ctx))
+        return
+
+    path = ti.get("file_path") or ti.get("notebook_path") or ti.get("path") or ""
+    if not path:
+        return
+    rp = rel(root, path)
+    if rp.startswith(".claude/nsit/"):
+        return
+    if tool in _EDIT_TOOLS:
+        for r in act:
+            if path_matches(rp, (r.get("forbid") or {}).get("paths")):
+                _record_block(root, r["id"])
+                emit("PreToolUse", decision="deny", reason=_deny_text("editing `%s`" % rp, r))
+                return
+        for b in instructions.derived_blocks(root):
+            if b["type"] == "path" and path_matches(rp, [b["pattern"]]):
+                emit("PreToolUse", decision="deny", reason=_deny_text("editing `%s`" % rp, line=b))
+                return
+    s = load_session(root, sid)
+    ctx = [r for r in act if (r.get("scope") or {}).get("paths") and path_matches(rp, r["scope"]["paths"]) and r["id"] not in s["shown"]]
+    if ctx:
+        _show(root, sid, s, ctx)
+        emit("PreToolUse", context="%s Rules for `%s`:\n%s" % (TAG, rp, "\n".join("- " + rule_brief(r) for r in ctx)))
+
+
+def _show(root, sid, s, rules):
+    s["shown"] = sorted(set(s["shown"]) | {r["id"] for r in rules})
+    save_session(root, sid, s)
+    with store.editing(root) as mem:
+        for r in rules:
+            x = store.get(mem, r["id"])
+            if x:
+                store.touch(x, "shown")
+
+
+def _record_block(root, rid):
+    with store.editing(root) as mem:
+        x = store.get(mem, rid)
+        if x:
+            store.touch(x, "blocked")
+
+
+# ---------------------------------------------------------------- PostToolUse / PostToolUseFailure
+
+_ENV_ERR = re.compile(
+    r"(command not found|not found|no such file|unknown (?:command|option|script)|missing script|is not recognized|no module named|"
+    r"not installed|cannot find|enoent|no rule to make target|unrecognized|invalid (?:option|choice|command)|deprecated|use .{1,40} instead|"
+    r"permission denied|requires|could not (?:find|locate|resolve)|does not exist|not a (?:git|valid)|unsupported)", re.I)
+_TEST_FAIL = re.compile(r"(assertionerror|\d+ failed|failing|expected .* (?:to|but)|traceback .*test_|tests? failed)", re.I)
+_GIT_MOVES = re.compile(r"\b(git\s+(merge|pull|tag|checkout|switch|rebase|mv|rm|branch\s+-[dD]|reset|cherry-pick)|gh\s+pr\s+merge|npm\s+version|mv\s)")
+
+
+def _related(failed: str, worked: str) -> bool:
+    a, b = normalize_command(failed), normalize_command(worked)
+    if not a or not b or a == b:
+        return False
+    ta, tb = set(a.split()), set(b.split())
+    if not ta & tb and similarity(a, b) < 0.3:
+        return False
+    j = len(ta & tb) / max(1, len(ta | tb))
+    return j >= 0.3
+
+
+def _is_nsit(cmd):
+    return os.path.basename((cmd.strip().split() or [""])[0].strip("'\"")) == "nsit"
+
+
+def on_post_tool_failure(data, root):
+    if data.get("tool_name") != "Bash" or data.get("is_interrupt"):
+        return
+    cmd = (data.get("tool_input") or {}).get("command") or ""
+    if not cmd or _is_nsit(cmd):
+        return
+    err = str(data.get("error") or data.get("tool_response") or "")
+    _note_failure(data, root, cmd, err, "PostToolUseFailure")
+
+
+def _note_failure(data, root, cmd, err, event):
+    sid = data.get("session_id", "")
+    s = load_session(root, sid)
+    s["bash_count"] += 1
+    tail = short(redact(err[-600:], root), 300)
+    s["failures"] = (s["failures"] + [{"cmd": normalize_command(cmd), "err": tail, "n": s["bash_count"], "at": now_iso()}])[-8:]
+    save_session(root, sid, s)
+    out = []
+    with store.editing(root) as mem:
+        count = store.note_failure(mem, root, cmd, err)
+        lesson = store.find_lesson(mem, cmd)
+    if lesson:
+        out.append("%s This is known: %s" % (TAG, rule_brief(lesson)))
+    else:
+        norm = normalize_command(cmd)
+        mention = []
+        for toks in command_parts(cmd)[:1]:
+            mention = instructions.lines_mentioning(root, " ".join(toks[:3]))
+        if mention:
+            m = mention[0]
+            out.append("%s A written instruction told you to run this (%s:%d: \"%s\") and it failed. If you find the command that works, "
+                       "keep it with `nsit learn --failed \"%s\" --worked \"<cmd>\" --replaces-line \"%s\"` so the old line is replaced, not contradicted."
+                       % (TAG, m["file"], m["lineno"], short(m["line"], 120), norm, short(m["line"].lstrip("-* "), 60)))
+        elif count >= 2:
+            out.append("%s `%s` has now failed %d times in this project (last error: %s). Find out how this project really does it, then keep it: "
+                       "`nsit learn --failed \"%s\" --worked \"<cmd>\" --why \"...\"`." % (TAG, short(norm, 80), count, short(tail, 120), norm))
+    if out:
+        emit(event, "\n".join(out))
+
+
+def on_post_tool(data, root):
+    if data.get("tool_name") != "Bash":
+        return
+    ti = data.get("tool_input") or {}
+    cmd = ti.get("command") or ""
+    if not cmd or _is_nsit(cmd) or ti.get("run_in_background"):
+        return
+    resp = data.get("tool_response")
+    code = None
+    if isinstance(resp, dict):
+        for k in ("exit_code", "exitCode", "returnCode", "code"):
+            if isinstance(resp.get(k), int):
+                code = resp[k]
+                break
+        if resp.get("interrupted"):
+            return
+    if code not in (None, 0):
+        err = (resp.get("stderr") or "") + "\n" + (resp.get("stdout") or "") if isinstance(resp, dict) else str(resp)
+        _note_failure(data, root, cmd, err, "PostToolUse")
+        return
+    sid = data.get("session_id", "")
+    s = load_session(root, sid)
+    s["bash_count"] += 1
+    out = []
+    lesson_for = None
+    for f in reversed(s["failures"]):
+        if f.get("resolved") or s["bash_count"] - f.get("n", 0) > 8:
+            continue
+        if _related(f["cmd"], cmd) and (_ENV_ERR.search(f.get("err", "")) or f["cmd"].split()[0] != normalize_command(cmd).split()[0]) \
+                and not _TEST_FAIL.search(f.get("err", "")):
+            lesson_for = f
+            break
+    if lesson_for:
+        lesson_for["resolved"] = True
+        with store.editing(root) as mem:
+            r, created = store.add_lesson(mem, root, lesson_for["cmd"], cmd, error=lesson_for.get("err", ""), session=sid)
+            replaced = store.apply_lesson_to_written_line(r, root)
+            render.render_all(root, mem)
+        if created:
+            out.append("%s Kept a lesson, %s: %s Why: %s%s If this is wrong, run `nsit forget %s`; to give a better reason, `nsit update %s --why \"...\"`."
+                       % (TAG, r["id"], r["text"], r["why"], (" Also fixed the outdated line in %s." % replaced[0]) if replaced else "", r["id"], r["id"]))
+    if _GIT_MOVES.search(cmd):
+        with store.editing(root) as mem:
+            notices = store.run_checks(mem, root)
+            if notices:
+                render.render_all(root, mem)
+        out += ["%s %s" % (TAG, n) for n in notices]
+    save_session(root, sid, s)
+    if out:
+        emit("PostToolUse", "\n".join(out))
+
+
+# ---------------------------------------------------------------- main
+
+HANDLERS = {
+    "SessionStart": on_session_start,
+    "UserPromptSubmit": on_user_prompt,
+    "PreToolUse": on_pre_tool,
+    "PostToolUse": on_post_tool,
+    "PostToolUseFailure": on_post_tool_failure,
+}
+
+
+def main():
+    raw = sys.stdin.read()
+    try:
+        data = json.loads(raw) if raw.strip() else {}
+    except Exception:
+        data = {}
+    event = (sys.argv[1] if len(sys.argv) > 1 else "") or data.get("hook_event_name", "")
+    root = None
+    try:
+        root = project_root(None if os.environ.get("CLAUDE_PROJECT_DIR") else (data.get("cwd") or None))
+        if os.environ.get("NSIT_DEBUG"):
+            with open(state_dir(root) / "events.log", "a") as fh:
+                fh.write(json.dumps({"event": event, "data": {k: v for k, v in data.items() if k != "transcript_path"}})[:3000] + "\n")
+        fn = HANDLERS.get(event)
+        if fn:
+            fn(data, root)
+    except Exception:
+        try:
+            log = state_dir(root or Path.cwd()) / "errors.log"
+            with open(log, "a") as fh:
+                fh.write("%s %s\n%s\n" % (now_iso(), event, traceback.format_exc()))
+        except Exception:
+            pass
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

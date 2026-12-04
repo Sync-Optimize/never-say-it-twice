@@ -1,0 +1,212 @@
+"""The instruction files Claude reads, as people wrote them: CLAUDE.md files and .claude/rules/*.md.
+
+From them the plugin derives
+  * blocks: a written "never run `X`" / "don't edit `path`" / "use `A`, not `B`" is enforced, not just repeated;
+  * stale lines: a line that points to a file or script that has gone (and where it went, if it moved).
+Lines inside the plugin's own managed block are skipped here: those come from memory.json.
+"""
+from __future__ import annotations
+
+import re
+import shutil
+from pathlib import Path
+
+from . import conditions
+from .util import git
+
+BEGIN = "<!-- never-say-it-twice:begin"
+END = "<!-- never-say-it-twice:end -->"
+
+_KNOWN_PROGRAMS = set(
+    """npm npx pnpm yarn bun deno node pip pip3 python python3 poetry pipenv uv pytest make git docker docker-compose
+    kubectl helm terraform rails rake bundle cargo go gradle mvn psql mysql rm curl wget sed jest vitest tsc eslint
+    prettier composer php mix flask django-admin alembic prisma supabase heroku gh aws gcloud firebase""".split()
+)
+_NEG_RE = re.compile(r"\b(never|don't|dont|do not|must not|mustn't|avoid|no longer|stop|not allowed to)\b", re.I)
+_EDIT_VERB_RE = re.compile(r"\b(edit|touch|modify|change|write|delete|remove|rename|move|commit|update|refactor|reformat)\b", re.I)
+_RUN_VERB_RE = re.compile(r"\b(run|use|call|execute|invoke|type|launch)\b", re.I)
+_CLAUSE_END_RE = re.compile(r";|\.\s|\s[-–—]\s|,?\s+(?:use|run|prefer|instead|but|rather|always|only)\b", re.I)
+_INSTEAD_RE = re.compile(r"\b(?:instead of|not|rather than|never)\s+`([^`]+)`", re.I)
+
+
+def instruction_files(root):
+    root = Path(root)
+    files = []
+    for name in ("CLAUDE.md", ".claude/CLAUDE.md", "CLAUDE.local.md"):
+        if (root / name).is_file():
+            files.append(root / name)
+    rules = root / ".claude" / "rules"
+    if rules.is_dir():
+        for f in sorted(rules.rglob("*.md")):
+            if "nsit" not in f.relative_to(rules).parts:
+                files.append(f)
+    code, out = git(root, "ls-files", "-co", "--exclude-standard", "*CLAUDE.md")
+    if code == 0:
+        for p in out.splitlines()[:40]:
+            f = root / p
+            if f.is_file() and f not in files and p not in ("CLAUDE.md", ".claude/CLAUDE.md"):
+                files.append(f)
+    return files
+
+
+def own_lines(path: Path):
+    """(line number, line) for every line a person wrote: not our managed block, not frontmatter, not code fences."""
+    try:
+        lines = path.read_text(errors="ignore").splitlines()
+    except Exception:
+        return []
+    out, in_block, in_fence, in_front = [], False, False, False
+    for i, line in enumerate(lines, 1):
+        s = line.strip()
+        if i == 1 and s == "---":
+            in_front = True
+            continue
+        if in_front:
+            if s == "---":
+                in_front = False
+            continue
+        if s.startswith(BEGIN):
+            in_block = True
+            continue
+        if s.startswith(END):
+            in_block = False
+            continue
+        if s.startswith("```"):
+            in_fence = not in_fence
+            continue
+        if in_block or in_fence or not s:
+            continue
+        out.append((i, line))
+    return out
+
+
+def _file_scope(path: Path, root: Path):
+    """A rule in `src/api/CLAUDE.md` applies to `src/api/**`; in .claude/rules with `paths:`, to those."""
+    root = Path(root)
+    if path.name in ("CLAUDE.md", "CLAUDE.local.md") and path.parent not in (root, root / ".claude"):
+        return [path.parent.relative_to(root).as_posix() + "/**"]
+    if ".claude/rules" in path.as_posix():
+        text = path.read_text(errors="ignore")
+        m = re.match(r"---\s*\n(.*?)\n---", text, re.S)
+        if m:
+            globs = re.findall(r"^\s*-\s*[\"']?([^\"'\n]+)[\"']?\s*$", m.group(1), re.M)
+            inline = re.search(r"^paths:\s*[\"']?([^\"'\n\[]+)[\"']?\s*$", m.group(1), re.M)
+            if inline:
+                globs += [g.strip() for g in inline.group(1).split(",")]
+            return [g.strip() for g in globs if g.strip()]
+    return []
+
+
+def _program_ok(cmd: str) -> bool:
+    first = cmd.strip().split()[0] if cmd.strip() else ""
+    return bool(first) and (first in _KNOWN_PROGRAMS or bool(shutil.which(first)))
+
+
+def derived_blocks(root):
+    """Blocks derived from written instructions: [{type: cmd|path, pattern, line, file, lineno, scope}]."""
+    root = Path(root)
+    out = []
+    for f in instruction_files(root):
+        scope = _file_scope(f, root)
+        relf = f.relative_to(root).as_posix()
+        for n, line in own_lines(f):
+            ticks = re.findall(r"`([^`\n]+)`", line)
+            if not ticks:
+                continue
+            seen = set()
+            # "use `pnpm`, not `npm`" / "`make all` instead of `make build`"
+            if re.search(r"\b(use|run|prefer|call)\b", line, re.I) or "instead of" in line.lower():
+                for bad in _INSTEAD_RE.findall(line):
+                    if _program_ok(bad) and not conditions.looks_like_path(bad.split()[0]):
+                        out.append({"type": "cmd", "pattern": bad.strip(), "line": line.strip(), "file": relf, "lineno": n, "scope": scope})
+                        seen.add(bad)
+            m = _NEG_RE.search(line)
+            if not m:
+                continue
+            after = line[m.end():]
+            # only the clause the "never" belongs to: "Never run `A` directly; use `B`" forbids A, not B
+            first = re.search(r"`[^`\n]+`", after)
+            if first:
+                after = after[: first.end()] + _CLAUSE_END_RE.split(after[first.end():], 1)[0]
+            tail_ticks = re.findall(r"`([^`\n]+)`", after)
+            for t in tail_ticks:
+                if t in seen:
+                    continue
+                if conditions.looks_like_path(t) and _EDIT_VERB_RE.search(after.split("`")[0] + " " + line[: m.start()]):
+                    out.append({"type": "path", "pattern": t.strip().rstrip("/"), "line": line.strip(), "file": relf, "lineno": n, "scope": scope})
+                elif _program_ok(t) and (_RUN_VERB_RE.search(after.split("`")[0]) or after.lstrip().startswith("`")):
+                    out.append({"type": "cmd", "pattern": t.strip(), "line": line.strip(), "file": relf, "lineno": n, "scope": scope})
+    return out
+
+
+def stale_lines(root, limit=8):
+    """Lines that point at a path or script that existed before and is gone now."""
+    root = Path(root)
+    out = []
+    for f in instruction_files(root):
+        relf = f.relative_to(root).as_posix()
+        for n, line in own_lines(f):
+            for t in re.findall(r"`([^`\n]+)`", line):
+                t = t.strip()
+                sc = conditions.parse_script(t)
+                if sc:
+                    if conditions.script_exists(root, *sc) is False:
+                        out.append({"file": relf, "lineno": n, "line": line.strip(), "missing": t, "moved_to": ""})
+                    continue
+                if not conditions.looks_like_path(t):
+                    continue
+                p = t.rstrip("/")
+                while p.startswith("./"):
+                    p = p[2:]
+                if not p or (root / p).exists() or p.startswith(("~", "/")):
+                    continue
+                moved = conditions.find_move(root, p)
+                if moved or conditions.existed_in_history(root, p):
+                    out.append({"file": relf, "lineno": n, "line": line.strip(), "missing": p, "moved_to": moved})
+            if len(out) >= limit:
+                return out
+    return out
+
+
+def replace_line(root, needle: str, new_text: str = None):
+    """Remove (or replace) one person-written line that contains `needle`. Returns (file, old line) or None."""
+    root = Path(root)
+    needle = needle.strip().lstrip("-* ").strip()
+    if not needle:
+        return None
+    for f in instruction_files(root):
+        lines = f.read_text(errors="ignore").splitlines(keepends=True)
+        mine = {n for n, _ in own_lines(f)}
+        for i, line in enumerate(lines, 1):
+            if i in mine and needle in line:
+                old = line.rstrip("\n")
+                if new_text is None:
+                    del lines[i - 1]
+                else:
+                    indent = re.match(r"\s*(?:[-*]\s+)?", old).group(0)
+                    lines[i - 1] = indent + new_text.strip() + "\n"
+                f.write_text("".join(lines))
+                return (f.relative_to(root).as_posix(), old.strip())
+    return None
+
+
+def rewrite_command_line(root, failed: str, worked: str, rid: str, day: str):
+    """A written line that tells Claude to run `failed` is updated in place to `worked` (with a short note),
+    instead of adding a lesson that contradicts it. Returns (file, old line) or None."""
+    for m in lines_mentioning(root, failed, limit=5):
+        if "`%s`" % failed in m["line"]:
+            new_line = m["line"].lstrip("-* ").replace("`%s`" % failed, "`%s`" % worked)
+            new_line += " (was `%s`, which failed here on %s; see %s)" % (failed, day, rid)
+            return replace_line(root, m["line"], new_line)
+    return None
+
+
+def lines_mentioning(root, token: str, limit=3):
+    out = []
+    for f in instruction_files(root):
+        for n, line in own_lines(f):
+            if "`%s`" % token in line or token in line:
+                out.append({"file": f.relative_to(Path(root)).as_posix(), "lineno": n, "line": line.strip()})
+                if len(out) >= limit:
+                    return out
+    return out
