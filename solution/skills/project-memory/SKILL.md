@@ -28,7 +28,7 @@ nsit remember --kind decision --text "Dates are stored in UTC and shown in the u
 - `--text`: the rule as an instruction. Keep the person's names and terms.
 - `--why`: their reason. If none was given and it isn't clear from context, write "not given"; never invent one.
 - `--who`: everyone who said or agreed it, when it isn't only the person you're talking to, e.g. `"Sam and Ana (design lead)"` (default: the person's git name).
-- Where it applies: `--paths` (globs) for folders or files, `--topics` for a kind of task, `--commands` for a command. Leave all out only for rules that truly apply everywhere: those go into CLAUDE.md, which is loaded every session.
+- Where it applies: `--paths` (globs) for folders or files, `--topics "migration,schema"` for a kind of task, `--commands` for a command. Leave all out for conventions that hold across the codebase (money and date formats, naming, style, tooling): those go into CLAUDE.md, which is loaded every session. Don't hide a codebase-wide convention behind a topic: it would only come up when a prompt happens to use that word.
 - `--until`: when it ends by itself:
   - `merged:<branch>` (or `merged:<branch>-><target>`)
   - `tag:<pattern>` such as `tag:v2.*`
