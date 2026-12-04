@@ -20,14 +20,14 @@ Keep a rule as soon as the person states it, without asking first, then tell the
 ```bash
 nsit remember --text "Use pnpm, never npm" --why "the lockfile is pnpm-lock.yaml; npm rewrites it" --forbid-cmd "npm"
 nsit remember --text "Don't change src/checkout/ until the redesign is merged" --why "Ana is rewriting it on the redesign branch" \
-  --who "Ana (design lead)" --paths "src/checkout/**" --forbid-path "src/checkout/**" --until "merged:redesign"
+  --who "the person and Ana (design lead)" --paths "src/checkout/**" --forbid-path "src/checkout/**" --until "merged:redesign"
 nsit remember --text "Migrations must be reversible: write down() too" --why "we roll back on failed deploys" --topics "migration,schema"
 nsit remember --kind decision --text "Dates are stored in UTC and shown in the user's zone" --why "agreed with the API team after the DST bug"
 ```
 
 - `--text`: the rule as an instruction. Keep the person's names and terms.
 - `--why`: their reason. If none was given and it isn't clear from context, write "not given"; never invent one.
-- `--who`: who said or agreed it, if it isn't the person you're talking to (default: their git name).
+- `--who`: everyone who said or agreed it, when it isn't only the person you're talking to, e.g. `"Sam and Ana (design lead)"` (default: the person's git name).
 - Where it applies: `--paths` (globs) for folders or files, `--topics` for a kind of task, `--commands` for a command. Leave all out only for rules that truly apply everywhere: those go into CLAUDE.md, which is loaded every session.
 - `--until`: when it ends by itself:
   - `merged:<branch>` (or `merged:<branch>-><target>`)

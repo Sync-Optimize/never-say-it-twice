@@ -94,7 +94,7 @@ def _cli_hint():
 # ---------------------------------------------------------------- SessionStart
 
 HOW_TO = """How to keep project memory (the never-say-it-twice plugin):
-- When the person states a rule, preference, decision or correction, even in passing ("we use X", "don't touch Y until Z", "no, run it like this"), keep it right away, without asking: `nsit remember --text "<the rule as an instruction>" --why "<their reason>"`. Add `--paths "<glob>"` if it is about certain folders or files, `--topics "<words>"` if it only matters for a kind of task, `--until "<condition>"` if it ends (merged:<branch>, tag:<pattern>, date:YYYY-MM-DD, gone:<path>, contains:<file>:<text>, version:>=X), `--forbid-cmd "<command>"` / `--forbid-path "<glob>"` if breaking it can be caught mechanically, and `--who "<name>"` if someone else agreed it. Then tell the person in one line what you kept.
+- When the person states a rule, preference, decision or correction, even in passing ("we use X", "don't touch Y until Z", "no, run it like this"), keep it right away, without asking: `nsit remember --text "<the rule as an instruction>" --why "<their reason>"`. Add `--paths "<glob>"` if it is about certain folders or files, `--topics "<words>"` if it only matters for a kind of task, `--until "<condition>"` if it ends (merged:<branch>, tag:<pattern>, date:YYYY-MM-DD, gone:<path>, contains:<file>:<text>, version:>=X), `--forbid-cmd "<command>"` / `--forbid-path "<glob>"` if breaking it can be caught mechanically, and `--who` naming everyone who agreed it when that isn't just the person (e.g. `--who "the person and Ana (design)"`). Then tell the person in one line what you kept.
 - If `nsit remember` says a similar rule exists, choose: `--replaces R<n>` (the new one supersedes it), `--replaces-line "<text>"` (it supersedes a line someone wrote in CLAUDE.md), or `--keep-both`. Never leave two lines that contradict each other.
 - When a rule no longer applies: `nsit end R<n> --reason "..."`. When a rule was wrong: `nsit forget R<n>`. To change one: `nsit update R<n> ...`.
 - When something fails because of how this project works, and you find the way that works: `nsit learn --failed "<cmd>" --worked "<cmd>" --why "..."`.
@@ -474,15 +474,7 @@ def on_post_tool(data, root):
         lesson_for["resolved"] = True
         with store.editing(root) as mem:
             r, created = store.add_lesson(mem, root, lesson_for["cmd"], cmd, error=lesson_for.get("err", ""), session=sid)
-            replaced = None
-            for m in instructions.lines_mentioning(root, lesson_for["cmd"], limit=1):
-                if "`%s`" % lesson_for["cmd"] in m["line"]:
-                    new_line = m["line"].lstrip("-* ").replace("`%s`" % lesson_for["cmd"], "`%s`" % normalize_command(cmd))
-                    new_line += " (was `%s`, which failed here on %s; see %s)" % (lesson_for["cmd"], now_iso()[:10], r["id"])
-                    hit = instructions.replace_line(root, m["line"], new_line)
-                    if hit:
-                        replaced = hit
-                        r["history"].append({"when": now_iso(), "what": "updated the written line in %s" % hit[0]})
+            replaced = store.apply_lesson_to_written_line(r, root)
             render.render_all(root, mem)
         if created:
             out.append("%s Kept a lesson, %s: %s Why: %s%s If this is wrong, run `nsit forget %s`; to give a better reason, `nsit update %s --why \"...\"`."
@@ -519,6 +511,9 @@ def main():
     root = None
     try:
         root = project_root(None if os.environ.get("CLAUDE_PROJECT_DIR") else (data.get("cwd") or None))
+        if os.environ.get("NSIT_DEBUG"):
+            with open(state_dir(root) / "events.log", "a") as fh:
+                fh.write(json.dumps({"event": event, "data": {k: v for k, v in data.items() if k != "transcript_path"}})[:3000] + "\n")
         fn = HANDLERS.get(event)
         if fn:
             fn(data, root)

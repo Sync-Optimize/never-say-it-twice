@@ -29,8 +29,11 @@ def rule_line(r, with_scope=True) -> str:
         bits[0] += "."
     bits.append("Why: %s" % r.get("why", "not given").rstrip(".") + ".")
     src = r.get("source", {}).get("type", "chat")
-    via = {"chat": "said in chat", "failure": "learned from a failed command", "import": "moved from CLAUDE.md"}.get(src, src)
-    bits.append("Source: %s, %s, %s." % (r.get("who", "unknown"), via, _date(r.get("when"))))
+    if src == "failure":
+        bits.append("Source: a failed command, %s." % _date(r.get("when")))
+    else:
+        via = {"chat": "said in chat", "import": "moved from CLAUDE.md"}.get(src, src)
+        bits.append("Source: %s, %s, %s." % (r.get("who", "unknown"), via, _date(r.get("when"))))
     if with_scope:
         bits.append("Applies: %s." % scope_text(r))
     if r.get("until"):
@@ -51,7 +54,8 @@ def claude_md_path(root) -> Path:
 
 def _block(mem) -> str:
     rules = [r for r in active(mem) if is_global(r) and r["kind"] in ("rule", "decision")]
-    lessons = [r for r in active(mem, "lesson") if is_global(r)]
+    # a lesson that already fixed a written line in place is not repeated here
+    lessons = [r for r in active(mem, "lesson") if is_global(r) and not r.get("inline")]
     if not rules and not lessons:
         return ""
     out = [BLOCK_HEAD, "## Project memory", ""]

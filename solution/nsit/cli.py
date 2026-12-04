@@ -252,6 +252,10 @@ def cmd_learn(a, root):
             if hit:
                 r["history"].append({"when": now_iso(), "what": "replaced the line in %s: %s" % hit})
                 notes.append("removed the old line from %s" % hit[0])
+        if not a.replaces_line:
+            hit = store.apply_lesson_to_written_line(r, root)
+            if hit:
+                notes.append("updated the outdated line in %s in place (it named `%s`)" % (hit[0], r["lesson"]["failed"]))
         render.render_all(root, mem)
     print("%s %s: %s\nWhy: %s" % ("Learned" if created else "Already known, confirmed", r["id"], r["text"], r["why"]))
     for n in notes:

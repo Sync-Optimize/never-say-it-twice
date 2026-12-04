@@ -183,10 +183,25 @@ class Scenarios(unittest.TestCase):
         md = p.read("CLAUDE.md")
         self.assertIn("Run tests with `pnpm test`", md)
         self.assertNotIn("- Run tests with `npm test`.", md)
-        self.assertIn("Run `pnpm test`, not `npm test`", md)
+        self.assertEqual(md.count("pnpm test"), 1, "the fixed line says it once; no contradicting or duplicate line")
+        self.assertIn("R1", p.read(".claude/nsit/MEMORY.md"))
         out = p.hook("PreToolUse", session_id="s2", tool_name="Bash", tool_input={"command": "npm test"})
         self.assertEqual(decision(out), "deny")
         self.assertIn("pnpm test", out["hookSpecificOutput"]["permissionDecisionReason"])
+
+    def test_learn_command_fixes_written_line(self):
+        p = self.p
+        r = p.nsit("learn", "--failed", "npm test", "--worked", "pnpm test", "--why", "pnpm workspaces")
+        self.assertIn("updated the outdated line", r.stdout)
+        md = p.read("CLAUDE.md")
+        self.assertNotIn("Run tests with `npm test`.", md)
+        self.assertEqual(md.count("pnpm test"), 1)
+
+    def test_lesson_without_written_line_goes_in_block(self):
+        p = self.p
+        p.nsit("learn", "--failed", "python manage.py", "--worked", "python3 manage.py", "--why", "no python on PATH")
+        md = p.read("CLAUDE.md")
+        self.assertIn("Run `python3 manage.py`, not `python manage.py`. Why: no python on PATH. Source: a failed command", md)
 
     def test_code_failure_is_not_a_lesson(self):
         p = self.p
@@ -238,6 +253,19 @@ class Scenarios(unittest.TestCase):
         self.assertEqual(decision(out), "deny")
         out = p.hook("PreToolUse", tool_name="Bash", tool_input={"command": "git push origin main"})
         self.assertEqual(decision(out), "")
+
+    def test_written_rule_blocks_only_the_forbidden_command(self):
+        p = self.p
+        p.write("CLAUDE.md", "- Never run `python3 -m unittest` directly; use `make test`, which sets up the test database first.\n"
+                             "- Don't run `npm publish`, run `make release` instead.\n")
+        p.write("Makefile", "test:\n\tpython3 -m unittest\nrelease:\n\techo\n")
+        out = p.hook("PreToolUse", tool_name="Bash", tool_input={"command": "python3 -m unittest -v"})
+        self.assertEqual(decision(out), "deny")
+        for ok in ("make test", "make release"):
+            out = p.hook("PreToolUse", tool_name="Bash", tool_input={"command": ok})
+            self.assertEqual(decision(out), "", ok)
+        out = p.hook("PreToolUse", tool_name="Bash", tool_input={"command": "npm publish"})
+        self.assertEqual(decision(out), "deny")
 
     def test_repeated_rule_becomes_a_block(self):
         p = self.p

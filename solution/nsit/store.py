@@ -171,6 +171,20 @@ def add_lesson(mem, root, failed: str, worked: str, error: str = "", why: str = 
     return r, True
 
 
+def apply_lesson_to_written_line(rule, root):
+    """If a person-written line says to run the failed command, fix that line in place. The lesson then stays
+    out of the CLAUDE.md block (the fixed line already says it) but keeps its record, block and history."""
+    from . import instructions  # local import: instructions imports nothing from here, but keep load order simple
+    ls = rule.get("lesson") or {}
+    if not ls.get("failed") or not ls.get("worked"):
+        return None
+    hit = instructions.rewrite_command_line(root, ls["failed"], ls["worked"], rule["id"], now_iso()[:10])
+    if hit:
+        rule["inline"] = hit[0]
+        rule.setdefault("history", []).append({"when": now_iso(), "what": "updated the written line in %s: %s" % hit})
+    return hit
+
+
 def note_failure(mem, root, cmd: str, error: str):
     """Count failures per command across sessions: a command that keeps failing becomes an instruction."""
     norm = normalize_command(cmd)

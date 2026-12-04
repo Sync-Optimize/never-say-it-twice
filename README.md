@@ -85,6 +85,8 @@ python3 -m unittest discover -s tests -v
 
 The scenario tests build a small git project in a temp folder. They feed the hooks the JSON Claude Code sends and run `nsit` the way Claude does, with one or more tests for each of the six jobs, plus secrets.
 
+Set `NSIT_DEBUG=1` before starting Claude to log every hook event the plugin receives to `.claude/nsit/state/events.log`. Errors are always logged to `.claude/nsit/state/errors.log`; a failing hook never interrupts Claude.
+
 ## Work log and configuration
 
 `.worklog/` is the work log Claude kept while building this. `CLAUDE.md` and `.claude/settings.json` are the Claude Code configuration used to build it.

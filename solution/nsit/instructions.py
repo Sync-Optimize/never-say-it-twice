@@ -25,6 +25,7 @@ _KNOWN_PROGRAMS = set(
 _NEG_RE = re.compile(r"\b(never|don't|dont|do not|must not|mustn't|avoid|no longer|stop|not allowed to)\b", re.I)
 _EDIT_VERB_RE = re.compile(r"\b(edit|touch|modify|change|write|delete|remove|rename|move|commit|update|refactor|reformat)\b", re.I)
 _RUN_VERB_RE = re.compile(r"\b(run|use|call|execute|invoke|type|launch)\b", re.I)
+_CLAUSE_END_RE = re.compile(r";|\.\s|\s[-–—]\s|,?\s+(?:use|run|prefer|instead|but|rather|always|only)\b", re.I)
 _INSTEAD_RE = re.compile(r"\b(?:instead of|not|rather than|never)\s+`([^`]+)`", re.I)
 
 
@@ -123,6 +124,10 @@ def derived_blocks(root):
             if not m:
                 continue
             after = line[m.end():]
+            # only the clause the "never" belongs to: "Never run `A` directly; use `B`" forbids A, not B
+            first = re.search(r"`[^`\n]+`", after)
+            if first:
+                after = after[: first.end()] + _CLAUSE_END_RE.split(after[first.end():], 1)[0]
             tail_ticks = re.findall(r"`([^`\n]+)`", after)
             for t in tail_ticks:
                 if t in seen:
@@ -182,6 +187,17 @@ def replace_line(root, needle: str, new_text: str = None):
                     lines[i - 1] = indent + new_text.strip() + "\n"
                 f.write_text("".join(lines))
                 return (f.relative_to(root).as_posix(), old.strip())
+    return None
+
+
+def rewrite_command_line(root, failed: str, worked: str, rid: str, day: str):
+    """A written line that tells Claude to run `failed` is updated in place to `worked` (with a short note),
+    instead of adding a lesson that contradicts it. Returns (file, old line) or None."""
+    for m in lines_mentioning(root, failed, limit=5):
+        if "`%s`" % failed in m["line"]:
+            new_line = m["line"].lstrip("-* ").replace("`%s`" % failed, "`%s`" % worked)
+            new_line += " (was `%s`, which failed here on %s; see %s)" % (failed, day, rid)
+            return replace_line(root, m["line"], new_line)
     return None
 
 
