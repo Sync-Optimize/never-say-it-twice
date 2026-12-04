@@ -173,6 +173,17 @@ class Scenarios(unittest.TestCase):
         out = p.hook("UserPromptSubmit", prompt="add a migration for the users table")
         self.assertIn("Migrations must have a down step", ctx(out))
 
+    def test_topic_rule_comes_up_by_word_or_file(self):
+        p = self.p
+        p.write("src/shop/pricing.py", "x = 1\n")
+        p.nsit("remember", "--text", "Money is integer cents", "--why", "floats broke invoices", "--topics", "pricing money")
+        out = p.hook("UserPromptSubmit", prompt="add a discount for big orders")
+        self.assertNotIn("integer cents", ctx(out))
+        out = p.hook("UserPromptSubmit", prompt="show the money as euros in the receipt")
+        self.assertIn("integer cents", ctx(out))
+        out = p.hook("PreToolUse", session_id="s9", tool_name="Read", tool_input={"file_path": str(p.root / "src/shop/pricing.py")})
+        self.assertIn("integer cents", ctx(out))
+
     # 4. Learn from what went wrong
     def test_learns_from_failure_and_fixes_written_line(self):
         p = self.p
