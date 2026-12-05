@@ -106,7 +106,7 @@ def parse_until(spec: str, root, when_iso: str = "") -> dict:
         cond["baseline"] = {"exists": bool(ref), "tip": _tip(root, ref), "ahead": _ahead(root, tgt, ref) if ref else -1}
         cond["desc"] = "branch `%s` is merged into `%s`" % (branch, tgt)
     elif kind == "tag":
-        code, out = git(root, "tag", "-l", value)
+        code, out = git(root, "tag", "-l", value, value[1:] if value[:1] in "vV" else "v" + value)
         cond["baseline"] = {"tags": out.split() if code == 0 else []}
         cond["desc"] = "a git tag matching `%s` exists" % value
     elif kind == "date":
@@ -163,7 +163,9 @@ def evaluate(cond: dict, root, rule_when: str = ""):
                         return True, "merge commit %s on `%s`: %s" % (line.split(" ", 1)[0], target, short(line.split(" ", 1)[-1], 80))
             return False, ""
         if kind == "tag":
-            code, out = git(root, "tag", "-l", cond.get("value", ""))
+            v = cond.get("value", "")
+            pats = [v, v[1:] if v[:1] in "vV" else "v" + v]  # "2.0.0" and "v2.0.0" name the same release
+            code, out = git(root, "tag", "-l", *pats)
             new = [t for t in out.split() if t not in (cond.get("baseline") or {}).get("tags", [])] if code == 0 else []
             if new:
                 return True, "tag `%s` now exists" % new[0]
@@ -285,6 +287,12 @@ def extract_refs(text: str, root, path_globs=()):
             if p and (root / p).exists() and p not in seen:
                 refs.append({"type": "path", "value": p})
                 seen.add(p)
+    for tok in re.findall(r"`([^`\n]+)`", text or ""):
+        t = tok.strip()
+        if looks_like_symbol(t) and not any(r["value"] == t for r in refs):
+            name = symbol_name(t)
+            if symbol_exists(root, name) and len(refs) < 12:
+                refs.append({"type": "symbol", "value": name})
     for g in path_globs or ():
         b = glob_base(g)
         if b and (root / b).exists() and b not in seen:
@@ -339,8 +347,78 @@ def check_ref(ref: dict, root):
         if (root / ref["value"]).exists():
             return None
         return {"missing": ref["value"], "moved_to": find_move(root, ref["value"])}
+    if ref.get("type") == "symbol":
+        if symbol_exists(root, ref["value"]):
+            return None
+        return {"missing": ref["value"], "moved_to": find_symbol_change(root, ref["value"])[1]}
     if ref.get("type") == "script":
         ok = script_exists(root, ref["runner"], ref["name"])
         if ok is False or ok is None:
             return {"missing": ref["value"], "moved_to": ""}
     return None
+
+
+# ---------------------------------------------------------------- names in the code (functions, classes, settings)
+
+_IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)*(?:\(\))?$")
+_IDENT_TOKEN_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+_NOT_CODE = (":!CLAUDE.md", ":!**/CLAUDE.md", ":!CLAUDE.local.md", ":!.claude")
+
+
+def looks_like_symbol(tok: str) -> bool:
+    """`get_user()`, `OrderService`, `settings.MAX_RETRIES`, `parseDate`: names a rule can point at in the code."""
+    t = tok.strip()
+    if not _IDENT_RE.match(t) or len(t) < 4:
+        return False
+    name = symbol_name(t)
+    if t.endswith("()"):
+        return len(name) >= 3
+    if "_" in name.strip("_") and len(name) >= 5:
+        return True
+    if re.search(r"[a-z][A-Z]", name):  # camelCase or PascalCase with two humps
+        return True
+    return False
+
+
+def symbol_name(tok: str) -> str:
+    return tok.strip().rstrip("()").rsplit(".", 1)[-1].rstrip("()")
+
+
+def symbol_exists(root, name: str) -> bool:
+    code, _ = git(root, "grep", "-q", "-w", "-I", "--untracked", "-e", name, "--", ".", *_NOT_CODE, timeout=8)
+    return code == 0
+
+
+def _diff_rename(diff: str, name: str) -> str:
+    """In a unified diff, find what `name` was renamed to: the token that took its place in the most similar line."""
+    import difflib
+    removed = [l[1:] for l in diff.splitlines() if l.startswith("-") and not l.startswith("---") and re.search(r"\b%s\b" % re.escape(name), l)]
+    added = [l[1:] for l in diff.splitlines() if l.startswith("+") and not l.startswith("+++")]
+    if not removed or not added:
+        return ""
+    votes = {}
+    for r in removed:
+        best = max(added, key=lambda a: difflib.SequenceMatcher(None, r, a).ratio())
+        if difflib.SequenceMatcher(None, r, best).ratio() < 0.5:
+            continue
+        rt, at = _IDENT_TOKEN_RE.findall(r), _IDENT_TOKEN_RE.findall(best)
+        for op, i1, i2, j1, j2 in difflib.SequenceMatcher(None, rt, at).get_opcodes():
+            if op == "replace" and name in rt[i1:i2] and i2 - i1 == j2 - j1:
+                new = at[j1 + rt[i1:i2].index(name)]
+                if new != name:
+                    votes[new] = votes.get(new, 0) + 1
+    return max(votes, key=votes.get) if votes else ""
+
+
+def find_symbol_change(root, name: str):
+    """(existed before, renamed to). Looks at uncommitted changes first, then the last commit that touched it."""
+    code, diff = git(root, "diff", "HEAD", "-U0", "--", ".", *_NOT_CODE, timeout=8)
+    if code == 0 and re.search(r"(?m)^-.*\b%s\b" % re.escape(name), diff):
+        return True, _diff_rename(diff, name)
+    code, sha = git(root, "log", "-S", name, "--format=%h", "-n", "1", "--", ".", *_NOT_CODE, timeout=8)
+    if code != 0 or not sha:
+        return False, ""
+    code, diff = git(root, "show", sha, "--format=", "-U0", "--", ".", *_NOT_CODE, timeout=8)
+    if code == 0 and re.search(r"(?m)^-.*\b%s\b" % re.escape(name), diff):
+        return True, _diff_rename(diff, name)
+    return False, ""

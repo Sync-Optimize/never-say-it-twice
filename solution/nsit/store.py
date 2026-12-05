@@ -229,9 +229,10 @@ def run_checks(mem, root, refs=True):
                 sc["paths"] = [p.replace(old, new, 1) if p.startswith(old) else p for p in sc.get("paths", [])]
                 r["forbid"]["paths"] = [p.replace(old, new, 1) if p.startswith(old) else p for p in r["forbid"].get("paths", [])]
                 ref["value"] = new
-                r.setdefault("history", []).append({"when": now_iso(), "what": "updated: `%s` moved to `%s`" % (old, new)})
+                verb = "was renamed to" if ref.get("type") == "symbol" else "moved to"
+                r.setdefault("history", []).append({"when": now_iso(), "what": "updated: `%s` %s `%s`" % (old, verb, new)})
                 r.pop("stale", None)
-                notices.append("%s updated: `%s` moved to `%s`, so the rule now points there." % (r["id"], old, new))
+                notices.append("%s updated: `%s` %s `%s`, so the rule now points there." % (r["id"], old, verb, new))
             elif not r.get("stale"):
                 r["stale"] = {"since": now_iso(), "missing": old}
                 r.setdefault("history", []).append({"when": now_iso(), "what": "flagged stale: `%s` is gone" % old})
