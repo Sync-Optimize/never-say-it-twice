@@ -95,6 +95,8 @@ python3 tests/consistency/run.py --jobs 4
 
 Set `NSIT_DEBUG=1` before starting Claude to log every hook event the plugin receives to `.claude/nsit/state/events.log`. Errors are always logged to `.claude/nsit/state/errors.log`; a failing hook never interrupts Claude.
 
-## Work log and configuration
+## Work log and Claude Code configuration
 
-`.worklog/` is the work log Claude kept while building this. `CLAUDE.md` and `.claude/settings.json` are the Claude Code configuration used to build it.
+- **Work log:** `.worklog/` has one entry per Claude reply, kept by Claude while building this, as the starter kit's `CLAUDE.md` asks.
+- **Configuration used to build it:** the starter kit's `CLAUDE.md` (it keeps the work log) and `.claude/settings.json` (it lets Claude write the log without asking), both unchanged. It was built in the Claude Code desktop app with Claude Opus 5.5, with no personal `CLAUDE.md`.
+- **Testing configuration:** `./try-plugin` (from the kit) runs Claude Code with only this plugin, with no personal settings, hooks, plugins, MCP servers or auto memory. `tests/consistency/run.py` uses the same flags for its headless sessions.
