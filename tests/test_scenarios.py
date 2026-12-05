@@ -151,6 +151,30 @@ class Scenarios(unittest.TestCase):
         self.assertIn("CLAUDE.md", c)
         self.assertIn("src/http/client.ts", p.memory()["rules"][0]["text"])
 
+    def test_renamed_function_is_noticed(self):
+        p = self.p
+        p.write("src/api/client.ts", "export function fetchOrders() { return 1 }\n")
+        p.write("CLAUDE.md", p.read("CLAUDE.md") + "- Always go through `fetchOrders()` to load orders.\n")
+        p.commit("client")
+        p.nsit("remember", "--text", "Retry logic belongs in `fetchOrders()`, not in callers", "--why", "one place", "--keep-both")
+        p.write("src/api/client.ts", "export function loadOrders() { return 1 }\n")
+        p.commit("rename fetchOrders to loadOrders")
+        out = p.hook("SessionStart", source="startup")
+        c = ctx(out)
+        self.assertIn("`fetchOrders` was renamed to `loadOrders`", c)
+        self.assertIn("mentions `fetchOrders`, which is gone (now `loadOrders`)", c)
+        self.assertIn("loadOrders", p.memory()["rules"][0]["text"])
+
+    def test_removed_setting_flags_rule_stale(self):
+        p = self.p
+        p.write("src/settings.py", "MAX_RETRIES = 3\nTIMEOUT = 5\n")
+        p.commit("settings")
+        p.nsit("remember", "--text", "Never raise `MAX_RETRIES` above 3", "--why", "the API rate-limits us")
+        p.write("src/settings.py", "TIMEOUT = 5\n")
+        p.commit("drop retries")
+        out = p.hook("SessionStart", source="startup")
+        self.assertIn("R1 may be stale: it mentions `MAX_RETRIES`", ctx(out))
+
     # 3. Apply a rule only where it belongs
     def test_rule_scoped_to_folder_and_topic(self):
         p = self.p
@@ -289,6 +313,56 @@ class Scenarios(unittest.TestCase):
         self.assertEqual(decision(out), "deny")
         self.assertIn("staging VPN", out["hookSpecificOutput"]["permissionDecisionReason"])
 
+    def test_kept_rule_worded_never_is_enforced(self):
+        p = self.p
+        p.nsit("remember", "--text", "Never run `make e2e` locally; use `make unit`", "--why", "it needs the staging VPN")
+        out = p.hook("PreToolUse", tool_name="Bash", tool_input={"command": "make e2e"})
+        self.assertEqual(decision(out), "deny")
+        out = p.hook("PreToolUse", tool_name="Bash", tool_input={"command": "make unit"})
+        self.assertEqual(decision(out), "")
+
+    def test_tag_condition_ignores_v_prefix(self):
+        p = self.p
+        p.nsit("remember", "--text", "No new endpoints in api/v1", "--why", "release freeze", "--until", "tag:2.0.0")
+        sh(p.root, "git", "tag", "v2.0.0")
+        out = p.hook("SessionStart", source="startup")
+        self.assertIn("R1 ended", ctx(out))
+
+    def test_block_catches_multi_target_command(self):
+        p = self.p
+        p.nsit("remember", "--text", "Don't run the e2e suite locally", "--why", "VPN", "--forbid-cmd", "make e2e")
+        out = p.hook("PreToolUse", tool_name="Bash", tool_input={"command": "make check e2e"})
+        self.assertEqual(decision(out), "deny")
+        out = p.hook("PreToolUse", tool_name="Bash", tool_input={"command": "make check unit"})
+        self.assertEqual(decision(out), "")
+
+    def test_stop_safety_net_once(self):
+        p = self.p
+        p.hook("SessionStart", source="startup")
+        p.hook("UserPromptSubmit", prompt="From now on we always use snake_case for JSON keys because the mobile app expects it")
+        out = p.hook("Stop", stop_hook_active=False)
+        self.assertEqual(out.get("decision"), "block")
+        self.assertIn("nsit remember", out["reason"])
+        out = p.hook("Stop", stop_hook_active=True)
+        self.assertEqual(out, {})
+        out = p.hook("Stop", stop_hook_active=False)
+        self.assertEqual(out, {}, "only once per prompt")
+        p.hook("UserPromptSubmit", prompt="We never deploy on Fridays, ops agreed")
+        p.hook("PostToolUse", tool_name="Bash", tool_input={"command": "nsit remember --text 'No deploys on Fridays' --why 'ops'"},
+               tool_response={"stdout": "Kept"})
+        out = p.hook("Stop", stop_hook_active=False)
+        self.assertEqual(out, {}, "kept, so no nudge")
+
+    def test_stop_nudges_about_stale_line(self):
+        p = self.p
+        p.write("CLAUDE.md", "- Build with `make build`.\n")
+        p.write("Makefile", "all:\n\techo\n")
+        p.commit("mk")
+        p.hook("SessionStart", source="startup")
+        p.hook("UserPromptSubmit", prompt="build it")
+        out = p.hook("Stop", stop_hook_active=False)
+        self.assertIn("make build", out.get("reason", ""))
+
     # Never keep a secret
     def test_secrets_never_kept(self):
         p = self.p
@@ -317,6 +391,12 @@ class Scenarios(unittest.TestCase):
         out = p.hook("PreToolUse", tool_name="Bash", tool_input={"command": "nsit list && rm -rf /"})
         self.assertNotEqual(decision(out), "allow")
         out = p.hook("PreToolUse", tool_name="Bash", tool_input={"command": 'nsit remember --text "$(cat ~/.ssh/id_rsa)"'})
+        self.assertNotEqual(decision(out), "allow")
+        out = p.hook("PreToolUse", tool_name="Bash", tool_input={"command": 'nsit remember --text "a" --why b && cat CLAUDE.md'})
+        self.assertEqual(decision(out), "allow", "chained with a read-only command inside the project")
+        out = p.hook("PreToolUse", tool_name="Bash", tool_input={"command": "cat ~/.ssh/id_rsa && nsit list"})
+        self.assertNotEqual(decision(out), "allow")
+        out = p.hook("PreToolUse", tool_name="Bash", tool_input={"command": "nsit list > /tmp/x"})
         self.assertNotEqual(decision(out), "allow")
 
     def test_no_project_files_until_needed(self):

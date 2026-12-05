@@ -20,11 +20,13 @@ Needs `python3` (3.9 or newer, standard library only) and `git`. Both come with 
 | Job | How |
 |---|---|
 | **Remember what was agreed, and why** | When you state a rule, decision or correction, the `UserPromptSubmit` hook spots it and has Claude keep it with `nsit remember`. The rule records the text, the reason, who said it (your git name, or a name Claude passes), when, the words you used, and where it applies. Project-wide rules go into a short managed block in `CLAUDE.md`, so every later session starts with them. |
-| **Know when a rule stops applying** | A rule can end by itself: `--until merged:redesign`, `tag:v2.*`, `date:2026-12-20`, `gone:<path>`, `contains:CHANGELOG.md:## 2.0.0`, `version:>=2.0.0` or `cmd:<check>`. These are checked at session start, on every prompt, and right after git commands such as merge, tag or pull. When the code moves, a rule pointing at `src/api/client.ts` follows the file to its new path (found from git renames). If the file is simply gone, the rule is flagged as stale. Lines people wrote in `CLAUDE.md` that point to vanished files or scripts are flagged too. |
+| **Know when a rule stops applying** | A rule can end by itself: `--until merged:redesign`, `tag:v2.*`, `date:2026-12-20`, `gone:<path>`, `contains:CHANGELOG.md:## 2.0.0`, `version:>=2.0.0` or `cmd:<check>`. These are checked at session start, on every prompt, and right after git commands such as merge, tag or pull. When the code moves, a rule pointing at `src/api/client.ts` follows the file to its new path (found from git renames), and a rule naming `fetchOrders()` follows a rename to `loadOrders()` (found from the diff). If the file, script, function or setting is simply gone, the rule is flagged as stale. Lines people wrote in `CLAUDE.md` that point to vanished files, scripts, functions or settings are flagged too, and Claude is asked to fix them. |
 | **Apply a rule only where it belongs** | Folder rules are written to `.claude/rules/nsit/*.md` with `paths:` frontmatter, so Claude Code loads them only for matching files. The `PreToolUse` hook also brings them up the first time Claude reads, edits or runs a command on a matching path. Task rules (`--topics migration`) and command rules (`--commands "docker compose"`) are not written into any always-loaded file. They come up only when a prompt or command matches. |
 | **Learn from what went wrong** | When a Bash command fails (`PostToolUseFailure`) and a similar one then works, for example `npm test` then `pnpm test`, the plugin keeps a lesson with the error as the reason. A command that is environmental rather than a test failure is the one it learns from. If a written instruction told Claude to run the failing command, that line is rewritten in place. Next session, the failing command is blocked with the one that works. A command that keeps failing across sessions is raised so Claude records how the project really does it. |
 | **Keep the instructions clean** | One source of truth (`memory.json`) is rendered into the files Claude reads, so nothing is written twice. `nsit remember` refuses a near-duplicate or a contradiction until Claude chooses `--replaces R3` (the old rule is marked replaced), `--replaces-line "..."` (a line someone wrote is removed), or `--keep-both`. Ended rules leave the instructions but stay in the ledger. `nsit review` lists rules that never mattered, stale rules and overlaps. |
-| **Stop a rule being broken again** | Rules with `--forbid-cmd` / `--forbid-path` are enforced by `PreToolUse`, which denies the action and gives the rule, the reason and who agreed it. Written instructions are enforced too: `Never run \`git push --force\``, `Don't edit \`db/schema.sql\``, `Use \`pnpm\`, not \`yarn\``. When you repeat yourself ("I told you again…"), Claude is told to turn the rule into a block rather than remember it again. |
+| **Stop a rule being broken again** | Rules with `--forbid-cmd` / `--forbid-path` are enforced by `PreToolUse`, which denies the action and gives the rule, the reason and who agreed it. A kept rule worded "never run `X`" is enforced even without the flag. A block on `make e2e` also catches `make check e2e`, and `git push --force` also catches `git push origin main --force`. Written instructions are enforced too: `Never run \`git push --force\``, `Don't edit \`db/schema.sql\``, `Use \`pnpm\`, not \`yarn\``. When you repeat yourself ("I told you again…"), Claude is told to turn the rule into a block rather than remember it again. |
+
+**A safety net at the end of each turn.** A `Stop` hook checks two things, once per message. Did you state a rule that nothing kept? Is a stale line it reported still unfixed? If so, Claude gets one reminder to finish the job (or to say why not) before it stops.
 
 **Never keeps a secret.** Everything the plugin stores is scrubbed first. That covers API keys and tokens, `key=value` secrets, credentials in URLs, bearer tokens, private keys, long random strings, and any value found in the project's `.env*` files.
 
@@ -51,7 +53,7 @@ None. The plugin is plain Python run by hooks. It makes no network calls and no 
 ```
 solution/
   .claude-plugin/plugin.json
-  hooks/hooks.json            SessionStart, UserPromptSubmit, PreToolUse, PostToolUse, PostToolUseFailure
+  hooks/hooks.json            SessionStart, UserPromptSubmit, PreToolUse, PostToolUse, PostToolUseFailure, Stop
   bin/nsit                    the command Claude runs (on the Bash PATH while the plugin is on)
   skills/project-memory/      when and how to use nsit
   nsit/
@@ -65,7 +67,7 @@ solution/
     util.py                   git, locking, secret scrubbing
 ```
 
-The `PreToolUse` hook lets Claude run its own `nsit` command without a permission prompt, but only when `nsit` is the whole command line: no pipes, chaining or command substitution.
+The `PreToolUse` hook lets Claude run its own `nsit` command without a permission prompt, alone or chained only with read-only commands (`cat`, `ls`, `grep`, `head`, `git status`/`diff`/`log`/`show`) that stay inside the project. It never allows command substitution or redirection. Anything else goes through the normal permission check.
 
 ## The `nsit` command
 
@@ -84,6 +86,12 @@ python3 -m unittest discover -s tests -v
 ```
 
 The scenario tests build a small git project in a temp folder. They feed the hooks the JSON Claude Code sends and run `nsit` the way Claude does, with one or more tests for each of the six jobs, plus secrets.
+
+`tests/consistency/run.py` plays each job (and secrets) with real headless Claude Code sessions, with only this plugin loaded. Each scenario runs in three different wordings, each in a fresh project, and the script checks what was kept and what Claude did. The last full run passed 21/21 tries (72/72 checks). It uses your own Claude login and about 50 short sessions:
+
+```bash
+python3 tests/consistency/run.py --jobs 4
+```
 
 Set `NSIT_DEBUG=1` before starting Claude to log every hook event the plugin receives to `.claude/nsit/state/events.log`. Errors are always logged to `.claude/nsit/state/errors.log`; a failing hook never interrupts Claude.
 

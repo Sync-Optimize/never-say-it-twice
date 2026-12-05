@@ -118,10 +118,19 @@ def command_matches(cmd: str, patterns) -> str:
             for target in (cmd, norm):
                 if re.search(rx, target.strip()):
                     return p
+            pw = p.split()
             for toks in command_parts(cmd):
                 if " ".join(toks).startswith(p.strip() + " ") or " ".join(toks) == p.strip():
                     return p
+                # `make e2e` also catches `make check e2e`; `git push --force` catches `git push origin main --force`
+                if len(pw) > 1 and toks and toks[0] == pw[0] and _subsequence(pw[1:], toks[1:]):
+                    return p
     return ""
+
+
+def _subsequence(needle, hay) -> bool:
+    it = iter(hay)
+    return all(any(w == h for h in it) for w in needle)
 
 
 # ---------------------------------------------------------------- text similarity

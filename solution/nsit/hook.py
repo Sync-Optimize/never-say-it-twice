@@ -112,6 +112,7 @@ def on_session_start(data, root):
     blocks = instructions.derived_blocks(root)
     s = load_session(root, sid)
     s["started"] = now_iso()
+    s["stale_reported"] = ["%s|%s" % (x["file"], x["missing"]) for x in stale]
     save_session(root, sid, s)
 
     out = [TAG + " Project memory is on for this project."]
@@ -125,10 +126,12 @@ def on_session_start(data, root):
         out.append("Since last time:")
         out += ["- " + n for n in notices]
     if stale:
-        out.append("Written instructions that look stale because the code moved (fix the line: edit it, or keep a replacement with `nsit remember ... --replaces-line \"...\"`):")
+        out.append("Written instructions that are stale because the code moved. Fix each line as soon as you know the right replacement:"
+                   " for a command, `nsit learn --failed \"<old>\" --worked \"<new>\" --why \"...\"` rewrites the line in place;"
+                   " otherwise edit the line, or ask the person if you can't tell:")
         for x in stale:
             out.append("- %s:%d mentions `%s`, which is gone%s: \"%s\"" % (
-                x["file"], x["lineno"], x["missing"], (" (it moved to `%s`)" % x["moved_to"]) if x["moved_to"] else "", short(x["line"], 140)))
+                x["file"], x["lineno"], x["missing"], (" (now `%s`)" % x["moved_to"]) if x["moved_to"] else "", short(x["line"], 140)))
     flagged = [r for r in act if r.get("stale")]
     for r in flagged:
         out.append("- %s may be stale (`%s` is gone): %s" % (r["id"], r["stale"]["missing"], short(r["text"], 120)))
@@ -151,7 +154,8 @@ _RULE_RE = re.compile(
     r"only (?:use|run|touch|edit)|until|leave .{1,40} alone|hands off|remember|rule|convention|policy|is deprecated|no longer|not allowed)\b", re.I)
 _WHY_RE = re.compile(r"\b(because|since|so that|the reason|otherwise|or else|as it|due to)\b", re.I)
 _REPEAT_RE = re.compile(
-    r"\b(again|i told you|i already (?:said|told)|as i said|how many times|keep (?:doing|running|using|editing|touching)|once more|"
+    r"\b((?:told|said|asked|reminded) you (?:this |that )?(?:before|already|again|twice)|i told you|i already (?:said|told)|as i said|how many times|"
+    r"keep (?:doing|running|using|editing|touching)|"
     r"for the (?:second|third|last) time|still (?:doing|running|using)|you did it again|stop doing|i said)\b", re.I)
 _CORRECTION_RE = re.compile(r"^\s*(no[,.! ]|nope|wrong|that'?s (?:wrong|not)|not like that|actually[, ]|don'?t do that|why did you)", re.I)
 
@@ -221,6 +225,8 @@ def on_user_prompt(data, root):
 
     repeat = bool(_REPEAT_RE.search(prompt))
     rule_like = bool(_RULE_RE.search(prompt)) or bool(_CORRECTION_RE.search(prompt))
+    s["rule_prompt"] = rule_like or repeat
+    s["nsit_ran"] = False
     if rule_like or repeat:
         msg = [TAG + " This message may state a project rule, decision, correction or a temporary constraint."
                " If it does, keep it now with `nsit remember --text \"...\" --why \"...\"` (add --paths/--topics/--until/--forbid-cmd/--forbid-path/--who as they fit;"
@@ -246,35 +252,77 @@ _EDIT_TOOLS = ("Edit", "Write", "MultiEdit", "NotebookEdit")
 _MUTATING = re.compile(r"(^|\s)(rm|mv|cp|sed\s+-i|perl\s+-i|truncate|tee|git\s+rm|git\s+mv|git\s+checkout\s+--|>|>>)(\s|$)")
 
 
-def _safe_nsit(cmd: str) -> bool:
-    """Our own CLI, alone on the line (no pipes, no chaining, no command substitution outside single quotes)."""
-    c = cmd.strip()
-    first = c.split(None, 1)[0] if c else ""
-    if os.path.basename(first.strip("'\"")) != "nsit":
-        return False
-    q = None
-    i = 0
+_READ_ONLY = {"cat", "ls", "head", "tail", "grep", "rg", "wc", "echo", "pwd", "true", "nsit"}
+_READ_ONLY_GIT = {"status", "diff", "log", "show"}
+
+
+def _split_unquoted(c: str):
+    """Split a shell line on unquoted &&, ||, ;, | and &. None if it has command substitution,
+    redirection (other than 2>/dev/null and 2>&1) or an unclosed quote."""
+    c = re.sub(r"\s2>(?:/dev/null|&1)", " ", c)
+    segs, cur, q, i = [], "", None, 0
     while i < len(c):
         ch = c[i]
         if q == "'":
+            cur += ch
             if ch == "'":
                 q = None
         elif q == '"':
-            if ch == "\\":
+            cur += ch
+            if ch == "\\" and i + 1 < len(c):
+                cur += c[i + 1]
                 i += 1
             elif ch == '"':
                 q = None
             elif ch == "`" or c.startswith("$(", i):
-                return False
+                return None
         else:
             if ch in "'\"":
                 q = ch
-            elif ch == "\\":
+                cur += ch
+            elif ch == "\\" and i + 1 < len(c):
+                cur += ch + c[i + 1]
                 i += 1
-            elif ch in ";&|<>`\n" or c.startswith("$(", i):
-                return False
+            elif ch in "`<>\n" or c.startswith("$(", i):
+                return None
+            elif c.startswith("&&", i) or c.startswith("||", i):
+                segs.append(cur)
+                cur = ""
+                i += 1
+            elif ch in ";|&":
+                segs.append(cur)
+                cur = ""
+            else:
+                cur += ch
         i += 1
-    return q is None
+    if q:
+        return None
+    segs.append(cur)
+    return [x.strip() for x in segs if x.strip()]
+
+
+def _safe_nsit(cmd: str) -> bool:
+    """Our own CLI, alone or chained only with read-only commands (cat, ls, grep, git status, ...),
+    with no command substitution or redirection. Anything else goes through the normal permission check."""
+    segs = _split_unquoted(cmd.strip())
+    if not segs:
+        return False
+    firsts = []
+    for seg in segs:
+        toks = seg.split()
+        prog = os.path.basename(toks[0].strip("'\""))
+        if prog == "git":
+            if len(toks) < 2 or toks[1] not in _READ_ONLY_GIT:
+                return False
+        elif prog not in _READ_ONLY:
+            return False
+        if prog != "nsit" and any(t.strip("'\"").startswith(("/", "~")) or ".." in t for t in toks[1:]):
+            return False  # read-only helpers stay inside the project
+        firsts.append(prog)
+    return "nsit" in firsts
+
+
+_NSIT_IN_CMD = re.compile(r"(?:^|[;&|]\s*)\s*\S*\bnsit\s+(remember|add|update|learn|end|forget)\b")
 
 
 def _cmd_paths(cmd: str):
@@ -312,7 +360,9 @@ def on_pre_tool(data, root):
         # 1. rules kept by the plugin that forbid a command or editing a path
         for r in act:
             fb = r.get("forbid") or {}
-            hit = command_matches(cmd, fb.get("commands"))
+            # a kept rule worded "never run `X`" is enforced even if it was saved without --forbid-cmd
+            worded = [pat for kind, pat in instructions.line_blocks(r["text"]) if kind == "cmd"] if r.get("kind") != "lesson" else []
+            hit = command_matches(cmd, (fb.get("commands") or []) + worded)
             if not hit and fb.get("paths") and _MUTATING.search(cmd):
                 if any(path_matches(rel(root, p), fb["paths"]) for p in _cmd_paths(cmd)):
                     hit = "a change to " + ", ".join(fb["paths"])
@@ -356,7 +406,8 @@ def on_pre_tool(data, root):
         return
     if tool in _EDIT_TOOLS:
         for r in act:
-            if path_matches(rp, (r.get("forbid") or {}).get("paths")):
+            worded = [pat for kind, pat in instructions.line_blocks(r["text"]) if kind == "path"] if r.get("kind") != "lesson" else []
+            if path_matches(rp, ((r.get("forbid") or {}).get("paths") or []) + worded):
                 _record_block(root, r["id"])
                 emit("PreToolUse", decision="deny", reason=_deny_text("editing `%s`" % rp, r))
                 return
@@ -460,6 +511,11 @@ def on_post_tool(data, root):
         return
     ti = data.get("tool_input") or {}
     cmd = ti.get("command") or ""
+    if cmd and _NSIT_IN_CMD.search(cmd):
+        sid = data.get("session_id", "")
+        s = load_session(root, sid)
+        s["nsit_ran"] = True
+        save_session(root, sid, s)
     if not cmd or _is_nsit(cmd) or ti.get("run_in_background"):
         return
     resp = data.get("tool_response")
@@ -507,6 +563,34 @@ def on_post_tool(data, root):
         emit("PostToolUse", "\n".join(out))
 
 
+# ---------------------------------------------------------------- Stop
+
+
+def on_stop(data, root):
+    """A safety net, once per prompt: don't end the turn with a stated rule unkept or a reported stale line unfixed."""
+    if data.get("stop_hook_active"):
+        return
+    sid = data.get("session_id", "")
+    s = load_session(root, sid)
+    reasons = []
+    if s.get("rule_prompt") and not s.get("nsit_ran") and s.get("stop_nag") != s.get("last_prompt_at"):
+        s["stop_nag"] = s.get("last_prompt_at")
+        reasons.append("The person's last message looked like it stated a project rule, decision, correction or temporary constraint,"
+                       " and nothing was kept. If it did, keep it now with `nsit remember` (with --why, and --paths/--topics/--until/--forbid-cmd"
+                       " as they fit) and mention it in one line. If it was only a one-off request, just finish.")
+    if s.get("stale_reported") and not s.get("stale_nagged"):
+        still = [x for x in instructions.stale_lines(root) if "%s|%s" % (x["file"], x["missing"]) in s["stale_reported"]]
+        if still:
+            s["stale_nagged"] = True
+            reasons.append("These instruction lines are still stale: " + "; ".join(
+                "%s:%d mentions `%s`, which is gone%s" % (x["file"], x["lineno"], x["missing"], (" (now `%s`)" % x["moved_to"]) if x["moved_to"] else "")
+                for x in still[:4]) + ". Fix them if you now know the right replacement (`nsit learn --failed ... --worked ...` for a command,"
+                " or edit the line); if you don't, leave them and say so in one line.")
+    save_session(root, sid, s)
+    if reasons:
+        sys.stdout.write(json.dumps({"decision": "block", "reason": TAG + " Before you finish: " + " ".join(reasons)}))
+
+
 # ---------------------------------------------------------------- main
 
 HANDLERS = {
@@ -515,6 +599,7 @@ HANDLERS = {
     "PreToolUse": on_pre_tool,
     "PostToolUse": on_post_tool,
     "PostToolUseFailure": on_post_tool_failure,
+    "Stop": on_stop,
 }
 
 

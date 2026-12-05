@@ -102,6 +102,35 @@ def _program_ok(cmd: str) -> bool:
     return bool(first) and (first in _KNOWN_PROGRAMS or bool(shutil.which(first)))
 
 
+def line_blocks(line: str):
+    """What one instruction line forbids: [("cmd"|"path", pattern)].
+    "Never run `A` directly; use `B`" -> A.  "Use `pnpm`, not `npm`" -> npm.  "Don't edit `db/schema.sql`" -> that path."""
+    out, seen = [], set()
+    if not re.search(r"`[^`\n]+`", line):
+        return out
+    if re.search(r"\b(use|run|prefer|call)\b", line, re.I) or "instead of" in line.lower():
+        for bad in _INSTEAD_RE.findall(line):
+            if _program_ok(bad) and not conditions.looks_like_path(bad.split()[0]):
+                out.append(("cmd", bad.strip()))
+                seen.add(bad)
+    m = _NEG_RE.search(line)
+    if not m:
+        return out
+    after = line[m.end():]
+    # only the clause the "never" belongs to
+    first = re.search(r"`[^`\n]+`", after)
+    if first:
+        after = after[: first.end()] + _CLAUSE_END_RE.split(after[first.end():], 1)[0]
+    for t in re.findall(r"`([^`\n]+)`", after):
+        if t in seen:
+            continue
+        if conditions.looks_like_path(t) and _EDIT_VERB_RE.search(after.split("`")[0] + " " + line[: m.start()]):
+            out.append(("path", t.strip().rstrip("/")))
+        elif _program_ok(t) and (_RUN_VERB_RE.search(after.split("`")[0]) or after.lstrip().startswith("`")):
+            out.append(("cmd", t.strip()))
+    return out
+
+
 def derived_blocks(root):
     """Blocks derived from written instructions: [{type: cmd|path, pattern, line, file, lineno, scope}]."""
     root = Path(root)
@@ -110,37 +139,13 @@ def derived_blocks(root):
         scope = _file_scope(f, root)
         relf = f.relative_to(root).as_posix()
         for n, line in own_lines(f):
-            ticks = re.findall(r"`([^`\n]+)`", line)
-            if not ticks:
-                continue
-            seen = set()
-            # "use `pnpm`, not `npm`" / "`make all` instead of `make build`"
-            if re.search(r"\b(use|run|prefer|call)\b", line, re.I) or "instead of" in line.lower():
-                for bad in _INSTEAD_RE.findall(line):
-                    if _program_ok(bad) and not conditions.looks_like_path(bad.split()[0]):
-                        out.append({"type": "cmd", "pattern": bad.strip(), "line": line.strip(), "file": relf, "lineno": n, "scope": scope})
-                        seen.add(bad)
-            m = _NEG_RE.search(line)
-            if not m:
-                continue
-            after = line[m.end():]
-            # only the clause the "never" belongs to: "Never run `A` directly; use `B`" forbids A, not B
-            first = re.search(r"`[^`\n]+`", after)
-            if first:
-                after = after[: first.end()] + _CLAUSE_END_RE.split(after[first.end():], 1)[0]
-            tail_ticks = re.findall(r"`([^`\n]+)`", after)
-            for t in tail_ticks:
-                if t in seen:
-                    continue
-                if conditions.looks_like_path(t) and _EDIT_VERB_RE.search(after.split("`")[0] + " " + line[: m.start()]):
-                    out.append({"type": "path", "pattern": t.strip().rstrip("/"), "line": line.strip(), "file": relf, "lineno": n, "scope": scope})
-                elif _program_ok(t) and (_RUN_VERB_RE.search(after.split("`")[0]) or after.lstrip().startswith("`")):
-                    out.append({"type": "cmd", "pattern": t.strip(), "line": line.strip(), "file": relf, "lineno": n, "scope": scope})
+            for kind, pat in line_blocks(line):
+                out.append({"type": kind, "pattern": pat, "line": line.strip(), "file": relf, "lineno": n, "scope": scope})
     return out
 
 
 def stale_lines(root, limit=8):
-    """Lines that point at a path or script that existed before and is gone now."""
+    """Lines that point at a path, script or name in the code that existed before and is gone now."""
     root = Path(root)
     out = []
     for f in instruction_files(root):
@@ -152,6 +157,13 @@ def stale_lines(root, limit=8):
                 if sc:
                     if conditions.script_exists(root, *sc) is False:
                         out.append({"file": relf, "lineno": n, "line": line.strip(), "missing": t, "moved_to": ""})
+                    continue
+                if conditions.looks_like_symbol(t) and not (root / t).exists():
+                    name = conditions.symbol_name(t)
+                    if not conditions.symbol_exists(root, name):
+                        existed, renamed = conditions.find_symbol_change(root, name)
+                        if existed:
+                            out.append({"file": relf, "lineno": n, "line": line.strip(), "missing": name, "moved_to": renamed})
                     continue
                 if not conditions.looks_like_path(t):
                     continue
