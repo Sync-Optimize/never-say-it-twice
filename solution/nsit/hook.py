@@ -101,13 +101,25 @@ HOW_TO = """How to keep project memory (the never-say-it-twice plugin):
 - Never put secrets (keys, tokens, .env values) in a rule. See `nsit --help` and the project-memory skill."""
 
 
+def _retire_after():
+    try:
+        return max(1, int(os.environ.get("NSIT_RETIRE_AFTER", "10")))
+    except ValueError:
+        return 10
+
+
 def on_session_start(data, root):
     sid = data.get("session_id", "")
     cleanup_sessions(root)
     with store.editing(root) as mem:
+        session_no = store.bump_session(mem)
         notices = store.run_checks(mem, root)
         render.render_all(root, mem)
         act = store.active(mem)
+        idle = store.idle_rules(mem, _retire_after())
+        for r, _ in idle:
+            r["retire_asked"] = session_no
+    tidy = instructions.tidy_report(root, act)
     stale = instructions.stale_lines(root)
     blocks = instructions.derived_blocks(root)
     s = load_session(root, sid)
@@ -135,6 +147,14 @@ def on_session_start(data, root):
     flagged = [r for r in act if r.get("stale")]
     for r in flagged:
         out.append("- %s may be stale (`%s` is gone): %s" % (r["id"], r["stale"]["missing"], short(r["text"], 120)))
+    if idle:
+        out.append("Rules that have not come up in a long while. Ask the person whether to retire each one;"
+                   " `nsit end <id> --reason \"never mattered\"` takes it out of the instructions and keeps it in the ledger:")
+        for r, n in idle:
+            out.append("- %s has not been needed in %d sessions: %s (%s)" % (r["id"], n, short(r["text"], 120), store.scope_text(r)))
+    if tidy:
+        out.append("Instructions to tidy, so they stay short with no duplicates. Fix each one now, or ask the person when it's a real conflict:")
+        out += ["- " + t for t in tidy]
     enforced = [r for r in act if (r.get("forbid") or {}).get("commands") or (r.get("forbid") or {}).get("paths")]
     if enforced or blocks:
         out.append("Enforced (the plugin blocks these): " + "; ".join(
@@ -214,7 +234,7 @@ def on_user_prompt(data, root):
                 continue
             if _topic_hit(r, words, low) or _path_mentioned(r, prompt):
                 relevant.append(r)
-                store.touch(r, "shown")
+                store.touch(r, "shown", mem)
         sims = store.similar_rules(mem, prompt, threshold=0.2, limit=3)
     if notices:
         out += ["%s %s" % (TAG, n) for n in notices]
@@ -431,14 +451,14 @@ def _show(root, sid, s, rules):
         for r in rules:
             x = store.get(mem, r["id"])
             if x:
-                store.touch(x, "shown")
+                store.touch(x, "shown", mem)
 
 
 def _record_block(root, rid):
     with store.editing(root) as mem:
         x = store.get(mem, rid)
         if x:
-            store.touch(x, "blocked")
+            store.touch(x, "blocked", mem)
 
 
 # ---------------------------------------------------------------- PostToolUse / PostToolUseFailure

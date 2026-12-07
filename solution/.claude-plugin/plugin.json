@@ -1,6 +1,6 @@
 {
   "name": "never-say-it-twice",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "Project memory for Claude Code: keeps rules and decisions with who, when and why; ends them when their condition is met or the code moves; brings them up only where they apply; learns from failed commands; and blocks rules that keep getting broken.",
   "author": {
     "name": "Sync-Optimize"

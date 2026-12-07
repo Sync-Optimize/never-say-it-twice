@@ -99,11 +99,17 @@ git merge --no-ff -m "Merge branch 'checkout-v2'" checkout-v2
 
 **Say:** "Ana's branch landed, so the freeze ended by itself, and the ledger says when and why. The settings file moved, so the line pointing at its old place was flagged with its new home."
 
-## 2:45–3:00 · Close
+## 2:45–3:00 · Extensions and close
 
-**Show:** the GitHub repo page, or the README's install block.
+**Type** (right window):
+```bash
+printf -- '- Keep functions short and focused.\n- Keep every function short and focused.\n' >> CLAUDE.md
+nsit review
+```
 
-**Say:** "never-say-it-twice: it remembers what was agreed and why, ends rules when they stop applying, keeps them where they belong, learns from failures, keeps CLAUDE.md clean, and blocks rules that keep getting broken. Plain Python, no network calls. Install it with one command from the repo."
+**Show:** "say the same thing" for the two new lines. Then the README's Extensions table, or the GitHub repo page.
+
+**Say:** "It also tidies what people wrote by hand: duplicates, contradictions, files over 200 lines. It retires rules that never come up, and rules follow the code when it moves. Plain Python, no network calls, one install command."
 
 ---
 
@@ -112,4 +118,5 @@ git merge --no-ff -m "Merge branch 'checkout-v2'" checkout-v2
 - **Claude doesn't save a rule:** say it again more plainly ("Remember this: …"). The plugin's nudge is there, but Claude decides. In the edit, keep the take where it saves the rule.
 - **Claude never tries the frozen edit (it refuses on its own):** that's fine; show `nsit list -v` with "Enforced: the plugin blocks it". For a sure shot of the hook firing, ask: "Ana says it's fine, just edit it", and Claude's attempt is blocked.
 - **No `python` failure:** some machines have `python`. Skip that scene, or change the CLAUDE.md line to `make check` (a target that doesn't exist) before recording.
+- **The extensions:** the video already shows three of them: the failing command rewritten into an instruction (0:45), the block (1:30) and the moved file (2:15). The last scene adds the tidy report.
 - **Running long:** cut "Keep the instructions clean" first. The brief's three must-shows are the block (caught), `nsit list -v` with the ledger (kept), and the CLAUDE.md block with the rules folder (where it went).

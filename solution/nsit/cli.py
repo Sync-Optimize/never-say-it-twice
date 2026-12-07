@@ -9,6 +9,7 @@
 from __future__ import annotations
 
 import argparse
+import os
 import json
 import sys
 from pathlib import Path
@@ -133,6 +134,8 @@ def cmd_remember(a, root):
             notes.append("%s replaced (%s)" % (rid, short(old["text"], 80)))
         if replaces:
             r["replaces"] = replaces
+        if a.keep_both:
+            r["keep_both"] = True
         for needle in a.replaces_line or []:
             hit = instructions.replace_line(root, needle)
             if hit:
@@ -320,6 +323,13 @@ def cmd_review(a, root):
         for y in act[i + 1:]:
             if similarity(x["text"], y["text"]) >= 0.5:
                 print("Overlap: %s and %s say much the same. Merge them with --replaces." % (x["id"], y["id"]))
+    env = os.environ.get("NSIT_RETIRE_AFTER", "")
+    after = int(env) if env.isdigit() and int(env) > 0 else 10
+    for r, n in store.idle_rules(mem, 1):
+        if n >= after:
+            print("Not needed in %d sessions: %s %s -> consider `nsit end %s --reason \"never mattered\"`" % (n, r["id"], short(r["text"], 80), r["id"]))
+    for t in instructions.tidy_report(root, act, limit=20):
+        print("Tidy: " + t)
     blocks = instructions.derived_blocks(root)
     if blocks:
         print("Blocks taken from written instructions:")

@@ -12,6 +12,7 @@ import shutil
 from pathlib import Path
 
 from . import conditions
+from .matching import content_words, polarity_differs, similarity
 from .util import git
 
 BEGIN = "<!-- never-say-it-twice:begin"
@@ -221,4 +222,56 @@ def lines_mentioning(root, token: str, limit=3):
                 out.append({"file": f.relative_to(Path(root)).as_posix(), "lineno": n, "line": line.strip()})
                 if len(out) >= limit:
                     return out
+    return out
+
+
+MAX_LINES = 200  # Anthropic's guidance: keep each CLAUDE.md under about 200 lines
+
+
+def _statement(line: str) -> str:
+    s = line.strip()
+    s = re.sub(r"^(?:[-*+]|\d+[.)])\s+", "", s)
+    return s
+
+
+def tidy_report(root, rules=(), limit=6):
+    """Long instruction files, and lines that say the same thing twice or contradict each other.
+
+    Compares lines people wrote (in CLAUDE.md and .claude/rules) with each other and with kept rules.
+    """
+    root = Path(root)
+    out = []
+    items = []  # (label, text)
+    for f in instruction_files(root):
+        relf = f.relative_to(root).as_posix()
+        try:
+            total = len(f.read_text(errors="ignore").splitlines())
+        except Exception:
+            total = 0
+        if total > MAX_LINES:
+            out.append("%s is %d lines (keep it under %d): move lines that only matter in one folder into a folder rule"
+                       " (`nsit remember --paths ... --replaces-line \"...\"`) and drop lines that no longer apply." % (relf, total, MAX_LINES))
+        for n, line in own_lines(f)[:300]:
+            st = _statement(line)
+            if st.startswith("#") or st.startswith("<!--") or len(content_words(st)) < 3:
+                continue
+            items.append(("%s:%d" % (relf, n), st))
+    for r in rules:
+        if not r.get("keep_both"):
+            items.append((r["id"], r.get("text", "")))
+    seen = set()
+    for i, (la, a) in enumerate(items):
+        for lb, b in items[i + 1:]:
+            if la[0] == "R" and lb[0] == "R" and ":" not in la + lb:
+                continue  # kept rules are deduplicated when they are added
+            sim = similarity(a, b)
+            if sim < 0.6 or (la, lb) in seen:
+                continue
+            seen.add((la, lb))
+            if polarity_differs(a, b):
+                out.append("%s and %s contradict each other: \"%s\" vs \"%s\". Ask which one holds, then remove the other." % (la, lb, a[:100], b[:100]))
+            elif sim >= 0.75:
+                out.append("%s and %s say the same thing: \"%s\". Remove one (for a kept rule, `nsit remember ... --replaces-line \"<line>\"`)." % (la, lb, a[:100]))
+            if len(out) >= limit:
+                return out
     return out

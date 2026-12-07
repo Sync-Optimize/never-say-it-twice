@@ -125,6 +125,7 @@ def new_rule(mem, root, *, text, why="", who="", kind="rule", paths=(), topics=(
         "status": "active",
         "stats": {"shown": 0, "blocked": 0, "last_used": ""},
         "history": [{"when": when, "what": "created"}],
+        "born_session": mem.get("sessions", 0),
     }
     rule["refs"] = conditions.extract_refs(text, root, rule["scope"]["paths"])
     mem["rules"].append(rule)
@@ -137,10 +138,42 @@ def end_rule(rule, reason: str, status="ended"):
     rule.setdefault("history", []).append({"when": now_iso(), "what": "%s: %s" % (status, reason)})
 
 
-def touch(rule, what="shown"):
+def touch(rule, what="shown", mem=None):
     st = rule.setdefault("stats", {"shown": 0, "blocked": 0, "last_used": ""})
     st[what] = st.get(what, 0) + 1
     st["last_used"] = today()
+    if mem is not None:
+        st["last_session"] = mem.get("sessions", 0)
+
+
+# ---------------------------------------------------------------- retiring rules that never matter
+
+
+def bump_session(mem) -> int:
+    """Count sessions, so 'never mattered' means 'not needed in N sessions', not N days."""
+    mem["sessions"] = mem.get("sessions", 0) + 1
+    for r in mem["rules"]:
+        r.setdefault("born_session", mem["sessions"])
+    return mem["sessions"]
+
+
+def idle_rules(mem, after: int):
+    """Scoped rules that haven't come up for `after` sessions, not yet put to the person this round.
+
+    Project-wide rules are in CLAUDE.md every session, so 'came up' can't be measured for them; lessons
+    guard against a mistake that may simply not be repeated. Only folder, task and command rules qualify.
+    """
+    now = mem.get("sessions", 0)
+    out = []
+    for r in active(mem):
+        if is_global(r) or r.get("kind") == "lesson":
+            continue
+        st = r.get("stats") or {}
+        last = max(st.get("last_session", 0), r.get("born_session", now))
+        asked = r.get("retire_asked", -10 ** 6)
+        if now - last >= after and now - asked >= after:
+            out.append((r, now - last))
+    return out
 
 
 # ---------------------------------------------------------------- lessons from failures
