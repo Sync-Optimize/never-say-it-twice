@@ -303,13 +303,13 @@ def _split_unquoted(c: str):
             elif ch == "\\" and i + 1 < len(c):
                 cur += ch + c[i + 1]
                 i += 1
-            elif ch in "`<>\n" or c.startswith("$(", i):
+            elif ch in "`<>" or c.startswith("$(", i):
                 return None
             elif c.startswith("&&", i) or c.startswith("||", i):
                 segs.append(cur)
                 cur = ""
                 i += 1
-            elif ch in ";|&":
+            elif ch in ";|&\n":
                 segs.append(cur)
                 cur = ""
             else:
@@ -467,7 +467,8 @@ _ENV_ERR = re.compile(
     r"(command not found|not found|no such file|unknown (?:command|option|script)|missing script|is not recognized|no module named|"
     r"not installed|cannot find|enoent|no rule to make target|unrecognized|invalid (?:option|choice|command)|deprecated|use .{1,40} instead|"
     r"permission denied|requires|could not (?:find|locate|resolve)|does not exist|not a (?:git|valid)|unsupported)", re.I)
-_TEST_FAIL = re.compile(r"(assertionerror|\d+ failed|failing|expected .* (?:to|but)|traceback .*test_|tests? failed)", re.I)
+_TEST_FAIL = re.compile(r"(assertionerror|\d+ failed|failing|expected .* (?:to|but)|traceback .*test_|tests? failed|"
+                        r"traceback(?!.*(?:modulenotfounderror|no module named))|syntaxerror|typeerror|nameerror|attributeerror)", re.I | re.S)
 _GIT_MOVES = re.compile(r"\b(git\s+(merge|pull|tag|checkout|switch|rebase|mv|rm|branch\s+-[dD]|reset|cherry-pick)|gh\s+pr\s+merge|npm\s+version|mv\s)")
 
 
@@ -475,6 +476,11 @@ def _related(failed: str, worked: str) -> bool:
     a, b = normalize_command(failed), normalize_command(worked)
     if not a or not b or a == b:
         return False
+    pa, pb = [" ".join(t) for t in command_parts(failed)], [" ".join(t) for t in command_parts(worked)]
+    if pa and len(pb) > len(pa) and all(x in pb for x in pa):
+        return False  # the same commands run again after a change (an edit, a setup step): a code fix, not a new way to run it
+    if "<<" in a + b or max(len(a), len(b)) > 160:
+        return False  # scripts and long one-off chains don't make readable lessons
     ta, tb = set(a.split()), set(b.split())
     if not ta & tb and similarity(a, b) < 0.3:
         return False

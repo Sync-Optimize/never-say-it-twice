@@ -245,6 +245,16 @@ class Scenarios(unittest.TestCase):
         out = p.hook("PostToolUse", tool_name="Bash", tool_input={"command": "pytest tests/test_a.py -x"}, tool_response={"stdout": "ok"})
         self.assertNotIn("lesson", ctx(out))
 
+    def test_rerun_after_a_code_fix_is_not_a_lesson(self):
+        p = self.p
+        p.hook("PostToolUseFailure", tool_name="Bash", tool_input={"command": "make check && python3 -c 'import app'"},
+               error="Exit code 1\nTraceback (most recent call last):\nTypeError: unsupported operand type(s) for |")
+        out = p.hook("PostToolUse", tool_name="Bash",
+                     tool_input={"command": "sed -i '' 's/a/b/' app.py && make check && python3 -c 'import app'"},
+                     tool_response={"stdout": "ok"})
+        self.assertNotIn("lesson", ctx(out))
+        self.assertFalse((p.root / ".claude/nsit/memory.json").exists() and p.memory()["rules"])
+
     def test_command_that_keeps_failing(self):
         p = self.p
         for sid in ("a", "b"):
@@ -398,6 +408,11 @@ class Scenarios(unittest.TestCase):
         self.assertNotEqual(decision(out), "allow")
         out = p.hook("PreToolUse", tool_name="Bash", tool_input={"command": "nsit list > /tmp/x"})
         self.assertNotEqual(decision(out), "allow")
+        two = 'nsit learn --failed "make test" --worked "make unit"\nnsit remember --text "Never run \\`make e2e\\`" --why "slow"'
+        out = p.hook("PreToolUse", tool_name="Bash", tool_input={"command": two})
+        self.assertEqual(decision(out), "allow", "two nsit calls on separate lines, with escaped backticks")
+        out = p.hook("PreToolUse", tool_name="Bash", tool_input={"command": "nsit list\nrm -rf src"})
+        self.assertNotEqual(decision(out), "allow")
 
     def test_no_project_files_until_needed(self):
         p = self.p
@@ -440,6 +455,7 @@ class Scenarios(unittest.TestCase):
         self.assertIn("say the same thing", out)
         self.assertIn("contradict each other", out)
         self.assertNotIn("lines (keep it under 200)", out)
+        self.assertNotIn("CLAUDE.md:5 and", out)  # "Use `pnpm`, not `yarn`" is a contrast, not a negation
         p.write("CLAUDE.md", p.read("CLAUDE.md") + "".join("- Note %d about module %d.\n" % (i, i) for i in range(210)))
         out = ctx(p.hook("SessionStart", source="startup", session_id="s2"))
         self.assertIn("lines (keep it under 200)", out)
