@@ -7,9 +7,10 @@ Built for Proxify's *Never say it twice* challenge.
 ## Install
 
 ```bash
-/plugin marketplace add Sync-Optimize/never-say-it-twice
-/plugin install never-say-it-twice@never-say-it-twice
+/plugin install never-say-it-twice --marketplace Sync-Optimize/never-say-it-twice
 ```
+
+Or in two steps: `/plugin marketplace add Sync-Optimize/never-say-it-twice`, then `/plugin install never-say-it-twice@never-say-it-twice`.
 
 Or try it from a checkout without installing: `claude --plugin-dir /full/path/to/never-say-it-twice/solution`.
 
@@ -23,12 +24,26 @@ Needs `python3` (3.9 or newer, standard library only) and `git`. Both come with 
 | **Know when a rule stops applying** | A rule can end by itself: `--until merged:redesign`, `tag:v2.*`, `date:2026-12-20`, `gone:<path>`, `contains:CHANGELOG.md:## 2.0.0`, `version:>=2.0.0` or `cmd:<check>`. These are checked at session start, on every prompt, and right after git commands such as merge, tag or pull. When the code moves, a rule pointing at `src/api/client.ts` follows the file to its new path (found from git renames), and a rule naming `fetchOrders()` follows a rename to `loadOrders()` (found from the diff). If the file, script, function or setting is simply gone, the rule is flagged as stale. Lines people wrote in `CLAUDE.md` that point to vanished files, scripts, functions or settings are flagged too, and Claude is asked to fix them. |
 | **Apply a rule only where it belongs** | Folder rules are written to `.claude/rules/nsit/*.md` with `paths:` frontmatter, so Claude Code loads them only for matching files. The `PreToolUse` hook also brings them up the first time Claude reads, edits or runs a command on a matching path. Task rules (`--topics migration`) and command rules (`--commands "docker compose"`) are not written into any always-loaded file. They come up only when a prompt or command matches. |
 | **Learn from what went wrong** | When a Bash command fails (`PostToolUseFailure`) and a similar one then works, for example `npm test` then `pnpm test`, the plugin keeps a lesson with the error as the reason. A command that is environmental rather than a test failure is the one it learns from. If a written instruction told Claude to run the failing command, that line is rewritten in place. Next session, the failing command is blocked with the one that works. A command that keeps failing across sessions is raised so Claude records how the project really does it. |
-| **Keep the instructions clean** | One source of truth (`memory.json`) is rendered into the files Claude reads, so nothing is written twice. `nsit remember` refuses a near-duplicate or a contradiction until Claude chooses `--replaces R3` (the old rule is marked replaced), `--replaces-line "..."` (a line someone wrote is removed), or `--keep-both`. Ended rules leave the instructions but stay in the ledger. `nsit review` lists rules that never mattered, stale rules and overlaps. |
+| **Keep the instructions clean** | One source of truth (`memory.json`) is rendered into the files Claude reads, so nothing is written twice. `nsit remember` refuses a near-duplicate or a contradiction until Claude chooses `--replaces R3` (the old rule is marked replaced), `--replaces-line "..."` (a line someone wrote is removed), or `--keep-both`. Ended rules leave the instructions but stay in the ledger. At session start it also checks the lines people wrote: a `CLAUDE.md` over 200 lines, two lines that say the same thing, or a line that contradicts another or a kept rule. Claude is asked to fix each one. `nsit review` lists all of this on demand. |
 | **Stop a rule being broken again** | Rules with `--forbid-cmd` / `--forbid-path` are enforced by `PreToolUse`, which denies the action and gives the rule, the reason and who agreed it. A kept rule worded "never run `X`" is enforced even without the flag. A block on `make e2e` also catches `make check e2e`, and `git push --force` also catches `git push origin main --force`. Written instructions are enforced too: `Never run \`git push --force\``, `Don't edit \`db/schema.sql\``, `Use \`pnpm\`, not \`yarn\``. When you repeat yourself ("I told you again…"), Claude is told to turn the rule into a block rather than remember it again. |
 
 **A safety net at the end of each turn.** A `Stop` hook checks two things, once per message. Did you state a rule that nothing kept? Is a stale line it reported still unfixed? If so, Claude gets one reminder to finish the job (or to say why not) before it stops.
 
 **Never keeps a secret.** Everything the plugin stores is scrubbed first. That covers API keys and tokens, `key=value` secrets, credentials in URLs, bearer tokens, private keys, long random strings, and any value found in the project's `.env*` files.
+
+## Extensions
+
+Beyond the six jobs (the brief's tie-breaker):
+
+| Extension | What it does |
+|---|---|
+| **A failing command becomes an instruction** | A command that failed and then worked in another form becomes a lesson. If a written line told Claude to run the failing form, that line is rewritten in place. The failing form is blocked next time, and a command that keeps failing across sessions is raised so Claude records how the project really does it. |
+| **Retire rules that never matter** | The plugin counts sessions and notes each time a folder, task or command rule comes up. A rule that hasn't come up in 10 sessions (`NSIT_RETIRE_AFTER` changes this) is put to the person once. Retiring it takes it out of the instructions and keeps it in the ledger. |
+| **Back a rule with a check** | A rule that can be checked mechanically (`--forbid-cmd`, `--forbid-path`, or worded "never run `X`" / "don't edit `Y`") is enforced by the `PreToolUse` hook, so it doesn't depend on Claude remembering it. |
+| **Rules follow the code** | A rule pointing at a file follows it when git shows the file moved. A rule naming a function follows a rename found in the diff. |
+| **Tidy report** | Finds long instruction files, duplicate lines and contradictions in what people wrote by hand, not only in what the plugin keeps. |
+| **End-of-turn safety net** | The `Stop` hook catches a stated rule that nothing kept, and a stale line that wasn't fixed. |
+| **Consistency run** | `tests/consistency/run.py` replays every job with real Claude sessions, in three wordings each, and checks the outcome. |
 
 ## What it writes, and where
 

@@ -404,6 +404,46 @@ class Scenarios(unittest.TestCase):
         p.hook("SessionStart", source="startup")
         self.assertNotIn("never-say-it-twice", p.read("CLAUDE.md"))
 
+    # Extension: retire a rule that never matters
+    def test_retire_rule_that_never_comes_up(self):
+        p = self.p
+        p.hook("SessionStart", source="startup")
+        p.nsit("remember", "--text", "Keep the legacy importer's CSV columns in their old order",
+               "--why", "an old partner still parses them", "--paths", "src/legacy/**")
+        p.nsit("remember", "--text", "Log every API retry", "--why", "we lost requests", "--paths", "src/api/**")
+        os.environ["NSIT_RETIRE_AFTER"] = "3"
+        try:
+            for i in range(2):
+                first = ctx(p.hook("SessionStart", source="startup", session_id="s%d" % (i + 2)))
+                self.assertNotIn("has not been needed", first)
+                p.hook("PreToolUse", session_id="s%d" % (i + 2), tool_name="Read",
+                       tool_input={"file_path": str(p.root / "src/api/client.ts")})
+            out = ctx(p.hook("SessionStart", source="startup", session_id="s9"))
+            again = ctx(p.hook("SessionStart", source="startup", session_id="s10"))
+            self.assertNotIn("R1 has not been needed", again)  # asked once, not every session
+        finally:
+            del os.environ["NSIT_RETIRE_AFTER"]
+        self.assertIn("R1 has not been needed in 3 sessions", out)
+        self.assertNotIn("R2 has not been needed", out)  # it came up every time src/api was read
+        p.nsit("end", "R1", "--reason", "never mattered")
+        self.assertEqual(p.memory()["rules"][0]["status"], "ended")
+        self.assertIn("never mattered", p.read(".claude/nsit/MEMORY.md"))
+
+    # Job 5, files short with no duplicates: flagged at session start
+    def test_tidy_report_duplicates_contradictions_and_length(self):
+        p = self.p
+        p.write("CLAUDE.md", p.read("CLAUDE.md") + "- Always run the linter before committing code.\n"
+                + "- Run the linter before committing code, always.\n"
+                + "- Write database migrations by hand with plain SQL files.\n"
+                + "- Never write database migrations by hand with plain SQL files.\n")
+        out = ctx(p.hook("SessionStart", source="startup"))
+        self.assertIn("say the same thing", out)
+        self.assertIn("contradict each other", out)
+        self.assertNotIn("lines (keep it under 200)", out)
+        p.write("CLAUDE.md", p.read("CLAUDE.md") + "".join("- Note %d about module %d.\n" % (i, i) for i in range(210)))
+        out = ctx(p.hook("SessionStart", source="startup", session_id="s2"))
+        self.assertIn("lines (keep it under 200)", out)
+
 
 if __name__ == "__main__":
     unittest.main()
