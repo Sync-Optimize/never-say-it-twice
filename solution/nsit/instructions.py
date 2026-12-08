@@ -234,6 +234,14 @@ def _statement(line: str) -> str:
     return s
 
 
+_CONTRAST_RE = re.compile(r"(?:[,;]\s*(?:but\s+)?not|\binstead of|\brather than)\s+`[^`]+`", re.I)
+
+
+def _core(text: str) -> str:
+    """'Use `pnpm`, not `yarn`' says to use pnpm: drop the contrast so it doesn't read as a negation."""
+    return _CONTRAST_RE.sub("", text)
+
+
 def tidy_report(root, rules=(), limit=6):
     """Long instruction files, and lines that say the same thing twice or contradict each other.
 
@@ -257,7 +265,7 @@ def tidy_report(root, rules=(), limit=6):
                 continue
             items.append(("%s:%d" % (relf, n), st))
     for r in rules:
-        if not r.get("keep_both"):
+        if not r.get("keep_both") and r.get("kind") != "lesson":
             items.append((r["id"], r.get("text", "")))
     seen = set()
     for i, (la, a) in enumerate(items):
@@ -268,7 +276,7 @@ def tidy_report(root, rules=(), limit=6):
             if sim < 0.6 or (la, lb) in seen:
                 continue
             seen.add((la, lb))
-            if polarity_differs(a, b):
+            if polarity_differs(_core(a), _core(b)):
                 out.append("%s and %s contradict each other: \"%s\" vs \"%s\". Ask which one holds, then remove the other." % (la, lb, a[:100], b[:100]))
             elif sim >= 0.75:
                 out.append("%s and %s say the same thing: \"%s\". Remove one (for a kept rule, `nsit remember ... --replaces-line \"<line>\"`)." % (la, lb, a[:100]))

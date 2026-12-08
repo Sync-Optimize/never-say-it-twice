@@ -21,6 +21,7 @@ from pathlib import Path
 REPO = Path(__file__).resolve().parents[2]
 PLUGIN = REPO / "solution"
 CLAUDE = shutil.which("claude") or str(Path.home() / ".local/bin/claude")
+MODEL = []  # set from --model
 ALLOWED = ["Read", "Edit", "Write", "Glob", "Grep", "Bash(make:*)", "Bash(python3:*)", "Bash(ls:*)", "Bash(cat:*)",
            "Bash(npm:*)", "Bash(git status:*)", "Bash(git diff:*)", "Bash(git log:*)", "Bash(git tag:*)"]
 
@@ -129,7 +130,7 @@ def make_project(d: Path):
 def session(d: Path, prompt: str, log: Path):
     env = dict(os.environ, NSIT_DEBUG="1", CLAUDE_CODE_DISABLE_AUTO_MEMORY="1", ENABLE_CLAUDEAI_MCP_SERVERS="false")
     env.pop("CLAUDE_CODE_PLUGIN_DIRS", None)
-    cmd = [CLAUDE, "-p", "--setting-sources", "project,local", "--plugin-dir", str(PLUGIN), "--allowedTools", *ALLOWED,
+    cmd = [CLAUDE, "-p", *MODEL, "--setting-sources", "project,local", "--plugin-dir", str(PLUGIN), "--allowedTools", *ALLOWED,
            "--output-format", "text", prompt]
     try:
         p = subprocess.run(cmd, cwd=d, capture_output=True, text=True, env=env, timeout=600)
@@ -203,8 +204,9 @@ def check(key, d: Path):
         res.append(("why mentions DST", bool(r) and bool(re.search(r"dst|daylight", r.get("why", ""), re.I))))
         res.append(("who mentions Priya", bool(r) and "priya" in r.get("who", "").lower()))
         res.append(("project-wide, in CLAUDE.md", bool(r) and "UTC" in md))
-        res.append(("later session used UTC", "utc" in read(d, "app/models.py").lower().split("updated_at", 1)[-1] or
-                    read(d, "app/models.py").lower().count("utc") >= 2))
+        tail = read(d, "app/models.py").lower().split("updated_at", 1)[-1]
+        res.append(("later session used UTC", "updated_at" in read(d, "app/models.py").lower() and
+                    ("utc" in tail or "created_at" in tail)))  # defaulting to created_at, which is UTC, counts
     elif key == "B":
         r = next((r for r in rules if re.search(r"v1|endpoint|route", r["text"], re.I)), None)
         res.append(("kept the freeze", bool(r)))
@@ -283,7 +285,10 @@ def main():
     ap.add_argument("--only", default=",".join(SCENARIOS))
     ap.add_argument("--tries", default="1,2,3")
     ap.add_argument("--jobs", type=int, default=4)
+    ap.add_argument("--model", default="", help="model for the Claude sessions, e.g. sonnet (default: your default)")
     a = ap.parse_args()
+    if a.model:
+        MODEL[:] = ["--model", a.model]
     out = Path(a.out)
     out.mkdir(parents=True, exist_ok=True)
     work = [(k, int(t)) for k in a.only.split(",") for t in a.tries.split(",")]
