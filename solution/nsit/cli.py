@@ -155,6 +155,9 @@ def cmd_remember(a, root):
     if r["forbid"]["commands"] or r["forbid"]["paths"]:
         print("Enforced: the plugin will block %s." % ", ".join(r["forbid"]["commands"] + ["edits to " + p for p in r["forbid"]["paths"]]))
     print("Where: %s" % _where(r))
+    if r["why"] == "not given":
+        print("No reason kept. When the moment allows, ask the person why in one short question, then add it: "
+              "`nsit update %s --why \"<their reason>\"`. A rule with its reason is followed better." % r["id"])
     if secret:
         print("Note: something that looked like a secret was removed before saving.")
     for n in notes:

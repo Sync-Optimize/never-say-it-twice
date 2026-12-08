@@ -204,6 +204,14 @@ def add_lesson(mem, root, failed: str, worked: str, error: str = "", why: str = 
     return r, True
 
 
+def _short_why(why: str) -> str:
+    """'`x` failed in this project with: Exit code 1 npm ERR! uses pnpm' -> 'uses pnpm'."""
+    why = re.sub(r"^`[^`]*` failed in this project with:\s*", "", why or "")
+    why = re.sub(r"\bExit code \d+\s*", "", why)
+    why = re.sub(r"\b(?:npm|yarn|pnpm) ERR!\s*", "", why)
+    return why.split(", and `")[0].strip()
+
+
 def apply_lesson_to_written_line(rule, root):
     """If a person-written line says to run the failed command, fix that line in place. The lesson then stays
     out of the CLAUDE.md block (the fixed line already says it) but keeps its record, block and history."""
@@ -211,7 +219,8 @@ def apply_lesson_to_written_line(rule, root):
     ls = rule.get("lesson") or {}
     if not ls.get("failed") or not ls.get("worked"):
         return None
-    hit = instructions.rewrite_command_line(root, ls["failed"], ls["worked"], rule["id"], now_iso()[:10])
+    hit = instructions.rewrite_command_line(root, ls["failed"], ls["worked"], rule["id"], now_iso()[:10],
+                                              _short_why(rule.get("why", "")))
     if hit:
         rule["inline"] = hit[0]
         rule.setdefault("history", []).append({"when": now_iso(), "what": "updated the written line in %s: %s" % hit})

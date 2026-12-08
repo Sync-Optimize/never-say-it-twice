@@ -217,6 +217,8 @@ class Scenarios(unittest.TestCase):
         self.assertIn("Kept a lesson", ctx(out))
         md = p.read("CLAUDE.md")
         self.assertIn("Run tests with `pnpm test`", md)
+        self.assertIn("which failed here on", md)
+        self.assertIn("npm is not supported", md)  # the rewritten line says why
         self.assertNotIn("- Run tests with `npm test`.", md)
         self.assertEqual(md.count("pnpm test"), 1, "the fixed line says it once; no contradicting or duplicate line")
         self.assertIn("R1", p.read(".claude/nsit/MEMORY.md"))
@@ -236,7 +238,7 @@ class Scenarios(unittest.TestCase):
         p = self.p
         p.nsit("learn", "--failed", "python manage.py", "--worked", "python3 manage.py", "--why", "no python on PATH")
         md = p.read("CLAUDE.md")
-        self.assertIn("Run `python3 manage.py`, not `python manage.py`. Why: no python on PATH. Source: a failed command", md)
+        self.assertIn("Run `python3 manage.py`, not `python manage.py`. Why: no python on PATH. Source: learned when `python manage.py` failed here", md)
 
     def test_code_failure_is_not_a_lesson(self):
         p = self.p
