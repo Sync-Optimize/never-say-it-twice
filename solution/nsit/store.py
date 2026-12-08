@@ -209,6 +209,7 @@ def _short_why(why: str) -> str:
     why = re.sub(r"^`[^`]*` failed in this project with:\s*", "", why or "")
     why = re.sub(r"\bExit code \d+\s*", "", why)
     why = re.sub(r"\b(?:npm|yarn|pnpm) ERR!\s*", "", why)
+    why = re.sub(r"(?:\(eval\)|zsh|bash|sh)(?::| line) ?\d+:\s*", "", why)
     return why.split(", and `")[0].strip()
 
 
