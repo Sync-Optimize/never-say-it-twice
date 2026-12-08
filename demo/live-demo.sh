@@ -4,6 +4,7 @@
 #
 #   ./demo/live-demo.sh [project folder]      default: ~/shop-live (built fresh; must not exist yet)
 #   STEP=1 ./demo/live-demo.sh                wait for Enter between scenes instead of pausing
+#   NOTES=0 ./demo/live-demo.sh               don't print the voice-over lines (for recording)
 set -euo pipefail
 repo="$(cd "$(dirname "$0")/.." && pwd)"
 proj="${1:-$HOME/shop-live}"
@@ -13,7 +14,7 @@ allowed="Read Edit Write Glob Grep Bash(python:*) Bash(python3:*) Bash(make:*) B
 Y=$'\033[33m'; B=$'\033[1m'; C=$'\033[36m'; E=$'\033[0m'
 
 scene() { printf '\n%s━━━ %s ━━━%s\n' "$B" "$1" "$E"; }
-say()   { printf '\n%sSAY: %s%s\n' "$Y" "$1" "$E"; pause; }
+say()   { [ "${NOTES:-1}" = 0 ] || printf '\n%sSAY: %s%s\n' "$Y" "$1" "$E"; pause; }
 pause() { if [ "${STEP:-}" = 1 ]; then read -r -p "  (Enter for the next scene) " _; else sleep "${PAUSE:-4}"; fi; }
 files() { printf '%s[Files]$ %s%s\n' "$C" "$1" "$E"; (cd "$proj" && bash -c "$1") || true; }
 claude_says() {  # claude_says "<prompt>" [--continue]
@@ -43,7 +44,7 @@ say "The project-wide rule is one line in CLAUDE.md, with why, who and when. The
 
 scene "1:30 Stop a rule being broken (a new session)"
 claude_says "Fix the typo 'recieve' in src/shop/legacy/checkout_v1.py."
-say "A brand-new session, and the rule is still there. It's not only a reminder: the plugin blocks the edit and says why."
+say "A brand-new session, and the rule is still there: Claude refuses and says which rule, who agreed it and why. And if it tried anyway, the plugin blocks the edit, so it doesn't depend on Claude remembering."
 
 scene "1:55 Keep the instructions clean (same session)"
 claude_says "Actually, accounting changed our mind: prices are stored as Decimal euros now, not integer cents, because they need sub-cent precision for VAT." --continue
