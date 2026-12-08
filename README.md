@@ -102,7 +102,7 @@ python3 -m unittest discover -s tests -v
 
 The scenario tests build a small git project in a temp folder. They feed the hooks the JSON Claude Code sends and run `nsit` the way Claude does, with one or more tests for each of the six jobs, plus secrets.
 
-`tests/consistency/run.py` plays each job (and secrets) with real headless Claude Code sessions, with only this plugin loaded. Each scenario runs in three different wordings, each in a fresh project, and the script checks what was kept and what Claude did. The last full runs passed 21/21 tries (72/72 checks): on Sonnet with this version, and on Opus with version 0.2.0. It uses your own Claude login and about 50 short sessions; `--model sonnet` picks the model:
+`tests/consistency/run.py` plays each job (and secrets) with real headless Claude Code sessions, with only this plugin loaded. Each scenario runs in three different wordings, each in a fresh project, and the script checks what was kept and what Claude did. The last full runs passed 21/21 tries (72/72 checks) on both Sonnet and Opus, with this version. It uses your own Claude login and about 50 short sessions; `--model sonnet` picks the model:
 
 ```bash
 python3 tests/consistency/run.py --jobs 4 --model sonnet
