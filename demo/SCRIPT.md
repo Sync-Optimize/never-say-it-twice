@@ -15,7 +15,8 @@ What the brief asks the video to show: **something being caught, what the plugin
    ```bash
    alias nsit="$HOME/never-say-it-twice/solution/bin/nsit"
    ```
-4. Do one full practice run, then delete `~/shop-demo` and build it again, so the recording starts clean.
+4. Optional: watch the whole script play once with real Claude sessions, each scene followed by its voice-over line: `./demo/live-demo.sh` (it builds `~/shop-live`; `STEP=1` waits for Enter between scenes).
+5. Do one full practice run, then delete `~/shop-demo` and build it again, so the recording starts clean.
 
 Claude's replies vary from run to run. Timings are targets; cut pauses while Claude thinks in the edit. The **say** lines are the voice-over; the **type** lines are what you type.
 
