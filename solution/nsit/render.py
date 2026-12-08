@@ -30,7 +30,9 @@ def rule_line(r, with_scope=True) -> str:
     bits.append("Why: %s" % r.get("why", "not given").rstrip(".") + ".")
     src = r.get("source", {}).get("type", "chat")
     if src == "failure":
-        bits.append("Source: a failed command, %s." % _date(r.get("when")))
+        failed = (r.get("lesson") or {}).get("failed", "")
+        bits.append(("Source: learned when `%s` failed here, %s." % (failed, _date(r.get("when")))) if failed
+                    else "Source: a failed command, %s." % _date(r.get("when")))
     else:
         via = {"chat": "said in chat", "import": "moved from CLAUDE.md"}.get(src, src)
         bits.append("Source: %s, %s, %s." % (r.get("who", "unknown"), via, _date(r.get("when"))))
@@ -61,11 +63,11 @@ def _block(mem) -> str:
     out = [BLOCK_HEAD, "## Project memory", ""]
     if rules:
         out.append("Agreed rules and decisions:")
-        out += [rule_line(r, with_scope=False) for r in rules]
+        out += [rule_line(r) for r in rules]
         out.append("")
     if lessons:
         out.append("How this project really works (learned from what went wrong):")
-        out += [rule_line(r, with_scope=False) for r in lessons]
+        out += [rule_line(r) for r in lessons]
         out.append("")
     out.append("Folder rules are in `.claude/rules/nsit/`; the full history, ended rules included, is in `.claude/nsit/MEMORY.md`.")
     out.append(END)

@@ -203,13 +203,15 @@ def replace_line(root, needle: str, new_text: str = None):
     return None
 
 
-def rewrite_command_line(root, failed: str, worked: str, rid: str, day: str):
+def rewrite_command_line(root, failed: str, worked: str, rid: str, day: str, why: str = ""):
     """A written line that tells Claude to run `failed` is updated in place to `worked` (with a short note),
     instead of adding a lesson that contradicts it. Returns (file, old line) or None."""
     for m in lines_mentioning(root, failed, limit=5):
         if "`%s`" % failed in m["line"]:
             new_line = m["line"].lstrip("-* ").replace("`%s`" % failed, "`%s`" % worked)
-            new_line += " (was `%s`, which failed here on %s; see %s)" % (failed, day, rid)
+            why = (why or "").strip().rstrip(".")
+            why = ": " + (why[:100].rsplit(" ", 1)[0] + "…" if len(why) > 100 else why) if why and why != "not given" else ""
+            new_line += " (was `%s`, which failed here on %s%s; see %s)" % (failed, day, why, rid)
             return replace_line(root, m["line"], new_line)
     return None
 
